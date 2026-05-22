@@ -1,7 +1,6 @@
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit, QTextEdit, QPushButton, \
-    QDialogButtonBox, QLabel, QMessageBox, QSpinBox, QCheckBox, QGroupBox, QCompleter, QMenu
-from PyQt6.QtCore import Qt, QStringListModel
-from src.core.crypto.key_derivation import KeyDerivation
+    QDialogButtonBox, QLabel, QMessageBox, QSpinBox, QCheckBox, QGroupBox
+from PyQt6.QtCore import Qt
 from src.core.vault.password_generator import PasswordGenerator
 from src.gui.password_strength_indicator import PasswordStrengthIndicator
 
@@ -10,9 +9,7 @@ class EntryDialog(QDialog):
     def __init__(self, parent=None, entry_data=None):
         super().__init__(parent)
         self.entry_data = entry_data
-        self.key_derivation = KeyDerivation()
         self.password_generator = PasswordGenerator()
-        self.username_suggestions = []
         self.setWindowTitle("Add Entry" if not entry_data else "Edit Entry")
         self.setMinimumWidth(600)
 
@@ -27,8 +24,6 @@ class EntryDialog(QDialog):
 
         self.username_edit = QLineEdit()
         self.username_edit.setPlaceholderText("username@example.com")
-        self.username_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.username_edit.customContextMenuRequested.connect(self.show_username_suggestions)
         form_layout.addRow("Username:", self.username_edit)
 
         password_group = QGroupBox("Password")
@@ -103,108 +98,6 @@ class EntryDialog(QDialog):
         layout.addWidget(button_box)
 
         self.update_ok_button()
-
-    def extract_domain_from_url(self, url):
-        if not url:
-            return None
-        url_lower = url.lower().strip()
-        if url_lower.startswith('https://'):
-            url_lower = url_lower[8:]
-        elif url_lower.startswith('http://'):
-            url_lower = url_lower[7:]
-        if url_lower.startswith('www.'):
-            url_lower = url_lower[4:]
-        domain = url_lower.split('/')[0].split('?')[0]
-        if '.' in domain:
-            parts = domain.split('.')
-            if len(parts) >= 2:
-                return parts[-2]
-        return None
-
-    def get_username_suggestions_for_domain(self, domain):
-        suggestions = []
-        domain_lower = domain.lower() if domain else ""
-
-        domain_patterns = {
-            'google': ['user@gmail.com', 'username@gmail.com', 'name@gmail.com'],
-            'gmail': ['user@gmail.com', 'username@gmail.com', 'name@gmail.com'],
-            'github': ['username', 'yourname', 'devusername'],
-            'gitlab': ['username', 'yourname', 'devusername'],
-            'facebook': ['user@facebook.com', 'name@facebook.com'],
-            'fb': ['user@facebook.com', 'name@facebook.com'],
-            'twitter': ['username', 'handle', 'user@twitter.com'],
-            'x': ['username', 'handle', 'user@x.com'],
-            'instagram': ['username', 'instaname', 'user@instagram.com'],
-            'linkedin': ['name.surname', 'username@linkedin.com'],
-            'amazon': ['user@amazon.com', 'username@amazon.com'],
-            'apple': ['user@icloud.com', 'username@apple.com'],
-            'icloud': ['user@icloud.com', 'username@icloud.com'],
-            'microsoft': ['user@outlook.com', 'username@microsoft.com'],
-            'outlook': ['user@outlook.com', 'username@outlook.com'],
-            'hotmail': ['user@hotmail.com', 'username@hotmail.com'],
-            'yahoo': ['user@yahoo.com', 'username@yahoo.com'],
-            'reddit': ['username', 'reddituser'],
-            'netflix': ['user@netflix.com', 'email@example.com'],
-            'spotify': ['username', 'user@spotify.com'],
-            'dropbox': ['user@dropbox.com', 'username@dropbox.com'],
-            'slack': ['user@slack.com', 'username@slack.com'],
-            'zoom': ['user@zoom.us', 'username@zoom.us'],
-            'discord': ['username', 'user#1234'],
-            'twitch': ['username', 'twitchuser'],
-            'paypal': ['user@paypal.com', 'username@paypal.com'],
-            'ebay': ['user@ebay.com', 'username@ebay.com'],
-            'aliexpress': ['user@aliexpress.com', 'username@aliexpress.com'],
-            'stackoverflow': ['username', 'user@stackoverflow.com'],
-            'medium': ['username', 'user@medium.com'],
-            'quora': ['username', 'user@quora.com'],
-            'pinterest': ['username', 'user@pinterest.com'],
-            'tumblr': ['username', 'user@tumblr.com'],
-            'whatsapp': ['phone_number', 'username'],
-            'telegram': ['username', 'phone_number'],
-            'viber': ['phone_number', 'username'],
-            'skype': ['username', 'live:username'],
-            'steam': ['username', 'steamusername'],
-            'epicgames': ['username', 'user@epicgames.com'],
-            'battlenet': ['username', 'battletag'],
-            'origin': ['username', 'user@origin.com'],
-            'ubi': ['username', 'user@ubisoft.com'],
-            'nintendo': ['username', 'user@nintendo.com'],
-            'playstation': ['username', 'user@playstation.com'],
-            'xbox': ['username', 'user@xbox.com']
-        }
-
-        for pattern, sugs in domain_patterns.items():
-            if pattern in domain_lower:
-                suggestions.extend(sugs)
-                break
-
-        if not suggestions:
-            suggestions = [f'user@{domain}.com', f'username@{domain}.com', domain]
-
-        return list(dict.fromkeys(suggestions))
-
-    def show_username_suggestions(self, position):
-        url = self.url_edit.text().strip()
-        if not url:
-            return
-
-        domain = self.extract_domain_from_url(url)
-        if not domain:
-            return
-
-        suggestions = self.get_username_suggestions_for_domain(domain)
-        if not suggestions:
-            return
-
-        menu = QMenu(self)
-        for suggestion in suggestions[:5]:
-            action = menu.addAction(suggestion)
-            action.triggered.connect(lambda checked, s=suggestion: self.username_edit.setText(s))
-        menu.addSeparator()
-        clear_action = menu.addAction("Clear")
-        clear_action.triggered.connect(lambda: self.username_edit.clear())
-
-        menu.exec(self.username_edit.mapToGlobal(position))
 
     def show_generator_dialog(self):
         dialog = QDialog(self)
@@ -327,9 +220,11 @@ class EntryDialog(QDialog):
                 feedback_text += "Suggestion: " + " ".join(feedback['suggestions'][:2])
             self.preview_feedback_label.setText(feedback_text)
 
-            if score >= 3:
+            if score == 4:
                 self.preview_feedback_label.setStyleSheet("font-size: 9px; color: green;")
-            elif score >= 2:
+            elif score == 3:
+                self.preview_feedback_label.setStyleSheet("font-size: 9px; color: #4caf50;")
+            elif score == 2:
                 self.preview_feedback_label.setStyleSheet("font-size: 9px; color: orange;")
             else:
                 self.preview_feedback_label.setStyleSheet("font-size: 9px; color: red;")
@@ -365,12 +260,15 @@ class EntryDialog(QDialog):
             feedback_text += "Suggestion: " + " ".join(details['feedback']['suggestions'][:2])
         self.strength_feedback_label.setText(feedback_text)
 
-        if score >= 3:
+        if score == 4:
             self.strength_feedback_label.setStyleSheet("font-size: 9px; color: green;")
             self.password_error_label.setText("")
-        elif score >= 2:
+        elif score == 3:
+            self.strength_feedback_label.setStyleSheet("font-size: 9px; color: #4caf50;")
+            self.password_error_label.setText("")
+        elif score == 2:
             self.strength_feedback_label.setStyleSheet("font-size: 9px; color: orange;")
-            self.password_error_label.setText("Password is moderate. Consider using a stronger password.")
+            self.password_error_label.setText("Password is fair. Consider using a stronger password.")
         else:
             self.strength_feedback_label.setStyleSheet("font-size: 9px; color: red;")
             self.password_error_label.setText("Password is too weak. Please use a stronger password.")
@@ -387,18 +285,9 @@ class EntryDialog(QDialog):
             self.url_error_label.setText("")
             self.url_error_label.setStyleSheet("color: green; font-size: 10px;")
             self.url_error_label.setText("Valid URL format")
-
-            domain = self.extract_domain_from_url(text)
-            if domain:
-                suggestions = self.get_username_suggestions_for_domain(domain)
-                if suggestions and not self.username_edit.text():
-                    self.username_edit.setPlaceholderText(f"Try: {suggestions[0]}")
-                else:
-                    self.username_edit.setPlaceholderText("username@example.com")
         else:
             self.url_error_label.setStyleSheet("color: red; font-size: 10px;")
             self.url_error_label.setText("Invalid URL format. Example: https://example.com")
-            self.username_edit.setPlaceholderText("username@example.com")
         self.update_ok_button()
 
     def is_valid_url(self, url):

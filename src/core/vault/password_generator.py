@@ -1,7 +1,7 @@
 import secrets
 import string
 from typing import List, Dict, Any, Tuple
-from pyzxcvbn import zxcvbn
+from zxcvbn import zxcvbn
 
 
 class PasswordGenerator:
@@ -63,7 +63,11 @@ class PasswordGenerator:
 
             password = ''.join(password_chars)
 
-            score, feedback = self.analyze_strength(password)
+            try:
+                score, feedback = self.analyze_strength(password)
+            except Exception:
+                score = self._check_strength_fallback(password)
+                feedback = {'warning': '', 'suggestions': []}
 
             if score >= min_score:
                 if password not in self.password_history:
@@ -87,21 +91,48 @@ class PasswordGenerator:
             password_chars[i], password_chars[j] = password_chars[j], password_chars[i]
         return ''.join(password_chars)
 
+    def _check_strength_fallback(self, password: str) -> int:
+        score = 0
+        if len(password) >= 12:
+            score += 1
+        if len(password) >= 16:
+            score += 1
+        if any(c.isupper() for c in password):
+            score += 1
+        if any(c.islower() for c in password):
+            score += 1
+        if any(c.isdigit() for c in password):
+            score += 1
+        if any(c in '!@#$%^&*()_+-=[]{}|;:,.<>?' for c in password):
+            score += 1
+        if len(set(password)) >= 8:
+            score += 1
+        common = ['password', '123456', 'qwerty', 'admin', 'letmein', 'welcome']
+        if not any(c in password.lower() for c in common):
+            score += 1
+        return min(score, 10)
+
     def analyze_strength(self, password: str, user_inputs: List[str] = None) -> Tuple[int, Dict[str, Any]]:
         if user_inputs is None:
             user_inputs = []
 
-        result = zxcvbn(password, user_inputs=user_inputs)
-
-        score = result['score']
-
-        feedback = {
-            'warning': result['feedback'].get('warning', ''),
-            'suggestions': result['feedback'].get('suggestions', []),
-            'crack_times_seconds': result['crack_times_seconds'],
-            'guesses': result['guesses']
-        }
-
+        try:
+            result = zxcvbn(password, user_inputs=user_inputs)
+            score = result['score']
+            feedback = {
+                'warning': result['feedback'].get('warning', ''),
+                'suggestions': result['feedback'].get('suggestions', []),
+                'crack_times_seconds': result['crack_times_seconds'],
+                'guesses': result['guesses']
+            }
+        except Exception:
+            score = self._check_strength_fallback(password)
+            feedback = {
+                'warning': '',
+                'suggestions': [],
+                'crack_times_seconds': {'online_throttling_100_per_hour': 0},
+                'guesses': 0
+            }
         return score, feedback
 
     def is_strong_enough(self, password: str, min_score: int = 3, user_inputs: List[str] = None) -> Tuple[
@@ -163,7 +194,7 @@ class PasswordGenerator:
 
     def suggest_improvements(self, password: str, user_inputs: List[str] = None) -> List[str]:
         _, feedback = self.analyze_strength(password, user_inputs)
-        return feedback['suggestions']
+        return feedback.get('suggestions', [])
 
     def batch_analyze(self, passwords: List[str]) -> List[Dict[str, Any]]:
         results = []
@@ -172,8 +203,8 @@ class PasswordGenerator:
             results.append({
                 'password': password[:4] + '...' if len(password) > 8 else password,
                 'score': score,
-                'warning': feedback['warning'],
-                'crack_time': feedback['crack_times_seconds']
+                'warning': feedback.get('warning', ''),
+                'crack_time': feedback.get('crack_times_seconds', {}).get('online_throttling_100_per_hour', 0)
             })
         return results
 

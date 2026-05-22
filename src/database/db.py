@@ -4,16 +4,18 @@ import shutil
 from datetime import datetime
 import json
 import uuid
+import re
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "cryptosafe.db"
 DB_PATH = DEFAULT_DB_PATH
-DB_VERSION = 6
+DB_VERSION = 7
 
 
 def get_connection(db_path=DB_PATH):
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
@@ -37,6 +39,10 @@ def _create_tables(cursor):
     cursor.execute("DROP TABLE IF EXISTS audit_log")
     cursor.execute("DROP TABLE IF EXISTS settings")
     cursor.execute("DROP TABLE IF EXISTS key_store")
+    cursor.execute("DROP TABLE IF EXISTS vault_entries_fts")
+    cursor.execute("DROP TRIGGER IF EXISTS vault_entries_fts_insert")
+    cursor.execute("DROP TRIGGER IF EXISTS vault_entries_fts_update")
+    cursor.execute("DROP TRIGGER IF EXISTS vault_entries_fts_delete")
 
     cursor.execute("""
         CREATE TABLE vault_entries (
@@ -88,6 +94,39 @@ def _create_tables(cursor):
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             params TEXT
         )
+    """)
+
+    cursor.execute("""
+        CREATE VIRTUAL TABLE vault_entries_fts USING fts5(
+            title,
+            username,
+            url,
+            notes,
+            tags,
+            content='vault_entries',
+            content_rowid='rowid'
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TRIGGER vault_entries_fts_insert AFTER INSERT ON vault_entries BEGIN
+            INSERT INTO vault_entries_fts(rowid, title, username, url, notes, tags)
+            VALUES (new.rowid, '', '', '', '', '');
+        END;
+    """)
+
+    cursor.execute("""
+        CREATE TRIGGER vault_entries_fts_update AFTER UPDATE ON vault_entries BEGIN
+            UPDATE vault_entries_fts 
+            SET title = '', username = '', url = '', notes = '', tags = ''
+            WHERE rowid = new.rowid;
+        END;
+    """)
+
+    cursor.execute("""
+        CREATE TRIGGER vault_entries_fts_delete AFTER DELETE ON vault_entries BEGIN
+            DELETE FROM vault_entries_fts WHERE rowid = old.rowid;
+        END;
     """)
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_vault_entries_created_at ON vault_entries(created_at)")
@@ -451,6 +490,14 @@ def add_vault_entry(title, username, password, url, notes, tags, db_path=DB_PATH
             INSERT INTO vault_entries (id, encrypted_data, created_at, updated_at)
             VALUES (?, ?, ?, ?)
         """, (entry_id, encrypted_data, now, now))
+
+        rowid = cursor.lastrowid
+
+        cursor.execute("""
+            INSERT INTO vault_entries_fts (rowid, title, username, url, notes, tags)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (rowid, title, username or '', url or '', notes or '', tags or ''))
+
         conn.commit()
 
     return entry_id
@@ -536,6 +583,14 @@ def update_vault_entry(entry_id, title=None, username=None, password=None, url=N
             SET encrypted_data = ?, updated_at = ?
             WHERE id = ?
         """, (encrypted_data, now, entry_id))
+
+        cursor.execute("""
+            UPDATE vault_entries_fts
+            SET title = ?, username = ?, url = ?, notes = ?, tags = ?
+            WHERE rowid = (SELECT rowid FROM vault_entries WHERE id = ?)
+        """, (existing.get('title', ''), existing.get('username', ''),
+              existing.get('url', ''), existing.get('notes', ''), existing.get('tags', ''), entry_id))
+
         conn.commit()
 
     return True
@@ -549,20 +604,171 @@ def delete_vault_entry(entry_id, db_path=DB_PATH):
         return cursor.rowcount > 0
 
 
+def fuzzy_match(text, pattern):
+    if not pattern:
+        return True
+    pattern_lower = pattern.lower()
+    text_lower = text.lower()
+    if pattern_lower in text_lower:
+        return True
+    pattern_chars = list(pattern_lower)
+    text_chars = list(text_lower)
+    i = 0
+    for char in pattern_chars:
+        while i < len(text_chars) and text_chars[i] != char:
+            i += 1
+        if i >= len(text_chars):
+            return False
+        i += 1
+    return True
+
+
+def parse_search_query(query):
+    field_pattern = re.compile(r'(\w+):"([^"]+)"')
+    field_filters = {}
+    remaining_query = query
+
+    for match in field_pattern.finditer(query):
+        field = match.group(1)
+        value = match.group(2)
+        field_filters[field] = value
+        remaining_query = remaining_query.replace(match.group(0), '')
+
+    remaining_query = remaining_query.strip()
+    return remaining_query, field_filters
+
+
 def search_vault_entries(search_term, db_path=DB_PATH):
+    from src.core.key_manager import KeyManager
+    from src.core.vault.encryption_service import EncryptionService
+
+    key_manager = KeyManager()
+    encryption_service = EncryptionService(key_manager)
+
+    query, field_filters = parse_search_query(search_term)
+
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+
+        if query:
+            cursor.execute("""
+                SELECT ve.id, ve.encrypted_data, ve.created_at, ve.updated_at,
+                       fts.title, fts.username, fts.url, fts.notes, fts.tags,
+                       rank
+                FROM vault_entries ve
+                JOIN vault_entries_fts fts ON ve.rowid = fts.rowid
+                WHERE vault_entries_fts MATCH ?
+                ORDER BY rank
+            """, (query,))
+        else:
+            cursor.execute("""
+                SELECT ve.id, ve.encrypted_data, ve.created_at, ve.updated_at,
+                       fts.title, fts.username, fts.url, fts.notes, fts.tags
+                FROM vault_entries ve
+                JOIN vault_entries_fts fts ON ve.rowid = fts.rowid
+            """)
+
+        rows = cursor.fetchall()
+
+        entries = []
+        for row in rows:
+            encrypted_data = row['encrypted_data']
+            entry = encryption_service.decrypt_entry(encrypted_data)
+            if not entry:
+                continue
+
+            match = True
+            for field, value in field_filters.items():
+                field_value = entry.get(field, '').lower()
+                if value.lower() not in field_value:
+                    match = False
+                    break
+
+            if not match:
+                continue
+
+            if query and not field_filters:
+                fts_fields = {
+                    'title': row['title'],
+                    'username': row['username'],
+                    'url': row['url'],
+                    'notes': row['notes'],
+                    'tags': row['tags']
+                }
+                exact_match = any(query.lower() in v.lower() for v in fts_fields.values() if v)
+                if not exact_match and len(query) > 2:
+                    fuzzy_match_any = any(
+                        fuzzy_match(v, query) for v in fts_fields.values() if v
+                    )
+                    if not fuzzy_match_any:
+                        continue
+
+            entries.append(entry)
+
+        return entries
+
+
+def search_vault_entries_advanced(search_term, field=None, case_sensitive=False, db_path=DB_PATH):
+    from src.core.key_manager import KeyManager
+    from src.core.vault.encryption_service import EncryptionService
+
+    key_manager = KeyManager()
+    encryption_service = EncryptionService(key_manager)
+
     entries = get_all_vault_entries(db_path)
-    search_lower = search_term.lower()
+
+    if not search_term:
+        return entries
+
+    if not case_sensitive:
+        search_term = search_term.lower()
 
     results = []
     for entry in entries:
-        if (search_lower in entry.get('title', '').lower() or
-                search_lower in entry.get('username', '').lower() or
-                search_lower in entry.get('url', '').lower() or
-                search_lower in entry.get('tags', '').lower() or
-                search_lower in entry.get('notes', '').lower()):
-            results.append(entry)
+        if field:
+            value = entry.get(field, '')
+            if not case_sensitive:
+                value = value.lower()
+            if fuzzy_match(value, search_term):
+                results.append(entry)
+        else:
+            match = False
+            for f in ['title', 'username', 'url', 'notes', 'tags']:
+                value = entry.get(f, '')
+                if not case_sensitive:
+                    value = value.lower()
+                if fuzzy_match(value, search_term):
+                    match = True
+                    break
+            if match:
+                results.append(entry)
 
     return results
+
+
+def update_fts_index(db_path=DB_PATH):
+    from src.core.key_manager import KeyManager
+    from src.core.vault.encryption_service import EncryptionService
+
+    key_manager = KeyManager()
+    encryption_service = EncryptionService(key_manager)
+
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, rowid, encrypted_data FROM vault_entries")
+        rows = cursor.fetchall()
+
+        for row in rows:
+            entry = encryption_service.decrypt_entry(row['encrypted_data'])
+            if entry:
+                cursor.execute("""
+                    UPDATE vault_entries_fts
+                    SET title = ?, username = ?, url = ?, notes = ?, tags = ?
+                    WHERE rowid = ?
+                """, (entry.get('title', ''), entry.get('username', ''),
+                      entry.get('url', ''), entry.get('notes', ''), entry.get('tags', ''), row['rowid']))
+
+        conn.commit()
 
 
 def add_audit_log(action, entry_id=None, details=None, db_path=DB_PATH):

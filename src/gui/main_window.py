@@ -472,10 +472,14 @@ class CryptoSafeMainWindow(QMainWindow):
             return
         entry_id = item.data(0, Qt.ItemDataRole.UserRole)
         if not entry_id:
+            QMessageBox.warning(self, "Warning", "Could not retrieve entry ID")
             return
-        entry = next((e for e in self.current_entries if e['id'] == entry_id), None)
+
+        entry = self.get_entry_by_id(entry_id)
         if not entry:
+            QMessageBox.warning(self, "Warning", "Entry not found")
             return
+
         dialog = EntryDialog(self, entry)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             data = dialog.get_data()
@@ -504,15 +508,24 @@ class CryptoSafeMainWindow(QMainWindow):
                     'created_at': entry.get('created_at', datetime.now().isoformat()),
                     'updated_at': datetime.now().isoformat()
                 }
-                for i, e in enumerate(self.current_entries):
-                    if e['id'] == entry_id:
-                        self.current_entries[i] = updated_entry
-                        break
-                self.table.update_entry_deferred(updated_entry)
+                self.update_entry_in_lists(updated_entry)
+                self.table.update_entry_in_table(updated_entry)
 
                 QMessageBox.information(self, "Success", "Entry updated successfully")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to update entry:\n{str(e)}")
+
+    def get_entry_by_id(self, entry_id):
+        for entry in self.current_entries:
+            if entry['id'] == entry_id:
+                return entry
+        return None
+
+    def update_entry_in_lists(self, updated_entry):
+        for i, entry in enumerate(self.current_entries):
+            if entry['id'] == updated_entry['id']:
+                self.current_entries[i] = updated_entry
+                break
 
     def delete_single_entry(self, item):
         entry_id = item.data(0, Qt.ItemDataRole.UserRole)
@@ -587,7 +600,7 @@ class CryptoSafeMainWindow(QMainWindow):
             return
 
         self.current_entries = get_all_vault_entries(self.current_db_path)
-        self.table.load_entries_async(self.current_entries, self)
+        self.table.load_entries(self.current_entries)
         self.status_bar.showMessage(f"Loaded {len(self.current_entries)} entries")
 
     def search_entries(self, text):
@@ -803,7 +816,7 @@ class CryptoSafeMainWindow(QMainWindow):
                     'updated_at': datetime.now().isoformat()
                 }
                 self.current_entries.append(new_entry)
-                self.table.add_entry_fast(new_entry)
+                self.table.add_entry(new_entry)
 
                 QMessageBox.information(self, "Success", "Entry added successfully")
             except Exception as e:
@@ -816,19 +829,22 @@ class CryptoSafeMainWindow(QMainWindow):
 
         selected = self.table.selectedItems()
         if not selected:
-            item = self.table.currentItem()
-            if not item:
+            current = self.table.currentItem()
+            if not current:
                 QMessageBox.warning(self, "Warning", "Please select an entry to edit")
                 return
-            selected = [item]
+            selected = [current]
+
+        if not selected:
+            QMessageBox.warning(self, "Warning", "Please select an entry to edit")
+            return
 
         entry_id = selected[0].data(0, Qt.ItemDataRole.UserRole)
         if not entry_id:
             QMessageBox.warning(self, "Warning", "Could not retrieve entry ID")
             return
 
-        entry = next((e for e in self.current_entries if e['id'] == entry_id), None)
-
+        entry = self.get_entry_by_id(entry_id)
         if not entry:
             QMessageBox.warning(self, "Warning", "Entry not found")
             return
@@ -861,11 +877,8 @@ class CryptoSafeMainWindow(QMainWindow):
                     'created_at': entry.get('created_at', datetime.now().isoformat()),
                     'updated_at': datetime.now().isoformat()
                 }
-                for i, e in enumerate(self.current_entries):
-                    if e['id'] == entry_id:
-                        self.current_entries[i] = updated_entry
-                        break
-                self.table.update_entry_deferred(updated_entry)
+                self.update_entry_in_lists(updated_entry)
+                self.table.update_entry_in_table(updated_entry)
 
                 QMessageBox.information(self, "Success", "Entry updated successfully")
             except Exception as e:
