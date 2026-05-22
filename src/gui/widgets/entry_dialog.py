@@ -87,15 +87,14 @@ class EntryDialog(QDialog):
 
         layout.addLayout(form_layout)
 
-        if entry_data:
-            self.load_entry_data()
-
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.ok_button = button_box.button(QDialogButtonBox.StandardButton.Ok)
-        self.ok_button.clicked.disconnect()
-        self.ok_button.clicked.connect(self.accept)
+        button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
+
+        if entry_data:
+            self.load_entry_data()
 
         self.update_ok_button()
 
