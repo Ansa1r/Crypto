@@ -96,15 +96,15 @@ class SettingsDialog(QDialog):
         layout = QFormLayout(self.security_tab)
 
         self.auto_lock_timeout = QSpinBox()
-        self.auto_lock_timeout.setRange(60, 7200)
+        self.auto_lock_timeout.setRange(60, 28800)
         self.auto_lock_timeout.setSuffix(" seconds")
-        self.auto_lock_timeout.setValue(self.settings.get('auto_lock_timeout', 3600))
+        self.auto_lock_timeout.setValue(self.settings.get('auto_lock_timeout', 300))
         layout.addRow("Auto-lock Timeout:", self.auto_lock_timeout)
 
         self.clipboard_timeout = QSpinBox()
         self.clipboard_timeout.setRange(5, 300)
         self.clipboard_timeout.setSuffix(" seconds")
-        self.clipboard_timeout.setValue(self.settings.get('clipboard_timeout', 15))
+        self.clipboard_timeout.setValue(self.settings.get('clipboard_timeout', 30))
         layout.addRow("Clipboard Clear Timeout:", self.clipboard_timeout)
 
         self.inactivity_lock = QCheckBox()
@@ -114,6 +114,23 @@ class SettingsDialog(QDialog):
         self.minimize_to_tray = QCheckBox()
         self.minimize_to_tray.setChecked(self.settings.get('minimize_to_tray', False))
         layout.addRow("Minimize to System Tray:", self.minimize_to_tray)
+
+        self.clipboard_never_clear = QCheckBox()
+        self.clipboard_never_clear.setChecked(self.settings.get('clipboard_timeout', 30) == 0)
+        layout.addRow("Never Auto-clear Clipboard:", self.clipboard_never_clear)
+        self.security_profile = QComboBox()
+        self.security_profile.addItems(["standard", "enhanced", "paranoid"])
+        profile_index = self.security_profile.findText(str(self.settings.get('security_profile', 'standard')))
+        self.security_profile.setCurrentIndex(max(0, profile_index))
+        layout.addRow("Security Profile:", self.security_profile)
+        self.activity_sensitivity = QComboBox()
+        self.activity_sensitivity.addItems(["low", "medium", "high"])
+        sensitivity_index = self.activity_sensitivity.findText(str(self.settings.get('activity_sensitivity', 'medium')))
+        self.activity_sensitivity.setCurrentIndex(max(0, sensitivity_index))
+        layout.addRow("Activity Sensitivity:", self.activity_sensitivity)
+        self.panic_exit = QCheckBox()
+        self.panic_exit.setChecked(bool(self.settings.get('panic_exit', False)))
+        layout.addRow("Exit Application in Panic Mode:", self.panic_exit)
 
     def _setup_key_derivation_tab(self):
         layout = QFormLayout(self.key_derivation_tab)
@@ -267,7 +284,7 @@ class SettingsDialog(QDialog):
         self.audit_log_retention_days = QSpinBox()
         self.audit_log_retention_days.setRange(7, 365)
         self.audit_log_retention_days.setSuffix(" days")
-        self.audit_log_retention_days.setValue(self.settings.get('audit_log_retention_days', 90))
+        self.audit_log_retention_days.setValue(self.settings.get('audit_log_retention_days', 365))
         layout.addRow("Audit Log Retention:", self.audit_log_retention_days)
 
     def reset_settings(self):
@@ -288,10 +305,14 @@ class SettingsDialog(QDialog):
             self.password_require_symbols.setChecked(self.settings.get('password_require_symbols', True))
             self.password_check_common.setChecked(self.settings.get('password_check_common', True))
 
-            self.auto_lock_timeout.setValue(self.settings.get('auto_lock_timeout', 3600))
-            self.clipboard_timeout.setValue(self.settings.get('clipboard_timeout', 15))
+            self.auto_lock_timeout.setValue(self.settings.get('auto_lock_timeout', 300))
+            self.clipboard_timeout.setValue(self.settings.get('clipboard_timeout', 30))
             self.inactivity_lock.setChecked(self.settings.get('inactivity_lock', True))
             self.minimize_to_tray.setChecked(self.settings.get('minimize_to_tray', False))
+            self.clipboard_never_clear.setChecked(self.settings.get('clipboard_timeout', 30) == 0)
+            self.security_profile.setCurrentText(str(self.settings.get('security_profile', 'standard')))
+            self.activity_sensitivity.setCurrentText(str(self.settings.get('activity_sensitivity', 'medium')))
+            self.panic_exit.setChecked(bool(self.settings.get('panic_exit', False)))
 
             self.argon2_time.setValue(self.settings.get('argon2_time_cost', 3))
             self.argon2_memory.setValue(self.settings.get('argon2_memory_cost', 65536))
@@ -313,7 +334,7 @@ class SettingsDialog(QDialog):
             self.backup_interval.setValue(self.settings.get('backup_interval', 86400))
             self.backup_retention_days.setValue(self.settings.get('backup_retention_days', 30))
             self.audit_log_enabled.setChecked(self.settings.get('audit_log_enabled', True))
-            self.audit_log_retention_days.setValue(self.settings.get('audit_log_retention_days', 90))
+            self.audit_log_retention_days.setValue(self.settings.get('audit_log_retention_days', 365))
 
             QMessageBox.information(self, "Settings Reset", "All settings have been reset to default values.")
 
@@ -344,9 +365,12 @@ class SettingsDialog(QDialog):
             'password_require_symbols': self.password_require_symbols.isChecked(),
             'password_check_common': self.password_check_common.isChecked(),
             'auto_lock_timeout': self.auto_lock_timeout.value(),
-            'clipboard_timeout': self.clipboard_timeout.value(),
+            'clipboard_timeout': 0 if self.clipboard_never_clear.isChecked() else self.clipboard_timeout.value(),
             'inactivity_lock': self.inactivity_lock.isChecked(),
             'minimize_to_tray': self.minimize_to_tray.isChecked(),
+            'security_profile': self.security_profile.currentText(),
+            'activity_sensitivity': self.activity_sensitivity.currentText(),
+            'panic_exit': self.panic_exit.isChecked(),
             'argon2_time_cost': self.argon2_time.value(),
             'argon2_memory_cost': self.argon2_memory.value(),
             'argon2_parallelism': self.argon2_parallelism.value(),

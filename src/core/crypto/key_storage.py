@@ -1,355 +1,235 @@
-import time
-import os
+from __future__ import annotations
+
 import json
-from typing import Optional, Dict
+import time
 from pathlib import Path
-from src.core.crypto.secure_memory import SecureMemory
-from src.core.crypto.keychain_integration import KeychainIntegration
+from threading import RLock
+
+from src.core.crypto.secure_memory import SecureBuffer
 
 
 class KeyStorage:
-    def __init__(self, username: str = "default", fallback_dir: Optional[Path] = None, auto_lock_manager=None):
-        self.secure_memory = SecureMemory()
-        self.encryption_key = None
-        self._multi_keys = {}
-        self.key_timestamp = 0.0
-        self.inactivity_timeout = 3600
-        self.username = username
-        self.keychain = KeychainIntegration()
-        self.use_keychain = self.keychain.is_available()
-        self.cache_derived_key = True
-        self.cache_ttl = 3600
+    _cache: dict[str, tuple[SecureBuffer, float, int]] = {}
+    _lock = RLock()
+
+    def __init__(self, username: str = "default", fallback_dir=None, auto_lock_manager=None, service_name: str = "CryptoSafe"):
+        self.username = username or "default"
+        self.service_name = service_name
+        self.fallback_dir = Path(fallback_dir).expanduser() if fallback_dir else None
         self.auto_lock_manager = auto_lock_manager
-        self._last_access_time = time.time()
+        self.use_keychain = True
+        self.key_timestamp = None
+        self._session_data = None
+        self._keychain_error = None
+        self.keychain_enabled = True
+        self.cache_enabled = True
+        self.cache_ttl = 3600
+        self._metadata_dir = Path.home() / ".cryptosafe"
+        self._metadata_dir.mkdir(parents=True, exist_ok=True)
 
-        if fallback_dir is None:
-            self.fallback_dir = Path.home() / ".cryptosafe"
-        else:
-            self.fallback_dir = fallback_dir
+    def _cache_name(self, purpose: str) -> str:
+        return f"{self.username}:{purpose}"
 
-        self.fallback_dir.mkdir(parents=True, exist_ok=True)
+    def _put_cache(self, purpose: str, key: bytes) -> None:
+        if not self.cache_enabled:
+            return
+        name = self._cache_name(purpose)
+        with self._lock:
+            old = self._cache.pop(name, None)
+            if old:
+                old[0].wipe()
+            self._cache[name] = (SecureBuffer(key), time.monotonic(), max(1, int(self.cache_ttl)))
 
-    def _update_last_access(self):
-        self._last_access_time = time.time()
-        if self.auto_lock_manager:
-            self.auto_lock_manager.on_activity_detected()
+    def _get_cache(self, purpose: str) -> bytes | None:
+        name = self._cache_name(purpose)
+        with self._lock:
+            item = self._cache.get(name)
+            if item is None:
+                return None
+            buffer, touched, ttl = item
+            if time.monotonic() - touched >= ttl:
+                buffer.wipe()
+                self._cache.pop(name, None)
+                return None
+            self._cache[name] = (buffer, time.monotonic(), ttl)
+            return buffer.read()
 
-    def _is_expired(self) -> bool:
-        if self.auto_lock_manager and self.auto_lock_manager.is_locked():
-            return True
-
-        if (time.time() - self.key_timestamp) > self.inactivity_timeout:
-            return True
-
-        return False
-
-    def enable_keychain(self, enable: bool):
-        if enable and self.keychain.is_available():
-            self.use_keychain = True
-        else:
-            self.use_keychain = False
-
-    def is_keychain_available(self) -> bool:
-        return self.keychain.is_available()
-
-    def get_keychain_error(self) -> Optional[str]:
-        return self.keychain.get_last_error()
-
-    def _get_fallback_path(self, key_type: str) -> Path:
-        return self.fallback_dir / f"{self.username}_{key_type}.json"
-
-    def _store_to_fallback(self, key_type: str, data: Dict) -> bool:
+    def _keychain_set(self, name: str, key: bytes) -> bool:
+        if not self.keychain_enabled or self.username == "default":
+            return False
         try:
-            file_path = self._get_fallback_path(key_type)
-            data['stored_at'] = time.time()
-            with open(file_path, 'w') as f:
-                json.dump(data, f)
+            import keyring
+            keyring.set_password(self.service_name, name, key.hex())
             return True
         except Exception:
             return False
 
-    def _load_from_fallback(self, key_type: str) -> Optional[Dict]:
-        try:
-            file_path = self._get_fallback_path(key_type)
-            if file_path.exists():
-                with open(file_path, 'r') as f:
-                    data = json.load(f)
-                return data
+    def _keychain_get(self, name: str) -> bytes | None:
+        if not self.keychain_enabled or self.username == "default":
             return None
+        try:
+            import keyring
+            value = keyring.get_password(self.service_name, name)
+            return bytes.fromhex(value) if value else None
         except Exception:
             return None
 
-    def _delete_fallback(self, key_type: str) -> bool:
+    def _keychain_delete(self, name: str) -> None:
         try:
-            file_path = self._get_fallback_path(key_type)
-            if file_path.exists():
-                file_path.unlink()
-            return True
+            import keyring
+            keyring.delete_password(self.service_name, name)
         except Exception:
-            return False
+            pass
 
-    def store_encryption_key(self, key: bytes, use_keychain: bool = True, cache_to_keychain: bool = True):
-        self.encryption_key = self.secure_memory.protect(key)
+    def store_encryption_key(self, key: bytes, use_keychain: bool = False, cache_key: bool = True, store_in_keychain: bool | None = None) -> bool:
+        if not isinstance(key, bytes) or len(key) != 32:
+            raise ValueError("Encryption key must be 32 bytes")
+        if cache_key:
+            self._put_cache("encryption", key)
+        if store_in_keychain is not None:
+            use_keychain = bool(use_keychain and store_in_keychain)
+        if use_keychain:
+            if not self._keychain_set(f"{self.username}:encryption", key):
+                self._keychain_error = "OS keychain is unavailable"
         self.key_timestamp = time.time()
-        self._update_last_access()
+        return True
 
-        stored = False
-        if use_keychain and self.use_keychain and self.username != "default":
-            metadata = {
-                'stored_at': time.time(),
-                'inactivity_timeout': self.inactivity_timeout
-            }
-            if self.keychain.store_encryption_key(self.username, key, metadata):
-                stored = True
-                if cache_to_keychain and self.cache_derived_key:
-                    self.keychain.store_derived_key_cache(self.username, key, self.cache_ttl)
-
-        if not stored:
-            fallback_data = {
-                'key': key.hex(),
-                'inactivity_timeout': self.inactivity_timeout,
-                'type': 'encryption_key'
-            }
-            self._store_to_fallback('enc_key', fallback_data)
-
-    def get_encryption_key(self, from_keychain: bool = True, use_cache: bool = True) -> Optional[bytes]:
-        if self.auto_lock_manager and self.auto_lock_manager.is_locked():
-            return None
-
-        if not self.encryption_key:
-            key = None
-
-            if from_keychain and self.use_keychain and self.username != "default":
-                if use_cache and self.cache_derived_key:
-                    key = self.keychain.get_derived_key_cache(self.username)
-
-                if not key:
-                    key = self.keychain.get_encryption_key(self.username)
-
-            if not key:
-                fallback_data = self._load_from_fallback('enc_key')
-                if fallback_data:
-                    key = bytes.fromhex(fallback_data['key'])
-
+    def get_encryption_key(self, use_keychain: bool = False, from_keychain: bool | None = None) -> bytes | None:
+        if from_keychain is not None:
+            use_keychain = bool(from_keychain)
+        key = self._get_cache("encryption")
+        if key is not None:
+            return key
+        if use_keychain:
+            key = self._keychain_get(f"{self.username}:encryption")
             if key:
-                self.encryption_key = self.secure_memory.protect(key)
-                self.key_timestamp = time.time()
-                self._update_last_access()
-                return key
-
-            return None
-
-        if self._is_expired():
-            self.clear()
-            return None
-
-        self._update_last_access()
-        return self.secure_memory.unprotect(self.encryption_key)
-
-    def store_key_for_purpose(self, purpose: str, key: bytes, salt: bytes = None, use_keychain: bool = True):
-        protected_key = self.secure_memory.protect(key)
-        self._multi_keys[purpose] = {
-            'key': protected_key,
-            'timestamp': time.time(),
-            'salt': salt.hex() if salt else None
-        }
-        self._update_last_access()
-
-        stored = False
-        if use_keychain and self.use_keychain and self.username != "default":
-            key_data = {
-                'key': key.hex(),
-                'salt': salt.hex() if salt else None,
-                'purpose': purpose
-            }
-            if self.keychain.store_key_for_purpose(self.username, purpose, key_data):
-                stored = True
-
-        if not stored:
-            fallback_data = {
-                'key': key.hex(),
-                'salt': salt.hex() if salt else None,
-                'purpose': purpose
-            }
-            self._store_to_fallback(f"key_{purpose}", fallback_data)
-
-    def get_key_for_purpose(self, purpose: str, from_keychain: bool = True) -> Optional[bytes]:
-        if self.auto_lock_manager and self.auto_lock_manager.is_locked():
-            return None
-
-        if purpose in self._multi_keys:
-            key_data = self._multi_keys[purpose]
-            if (time.time() - key_data['timestamp']) <= self.inactivity_timeout:
-                self._update_last_access()
-                return self.secure_memory.unprotect(key_data['key'])
-
-        key = None
-        if from_keychain and self.use_keychain and self.username != "default":
-            key_data = self.keychain.get_key_for_purpose(self.username, purpose)
-            if key_data:
-                key = bytes.fromhex(key_data['key'])
-
-        if not key:
-            fallback_data = self._load_from_fallback(f"key_{purpose}")
-            if fallback_data:
-                key = bytes.fromhex(fallback_data['key'])
-
-        if key:
-            protected_key = self.secure_memory.protect(key)
-            self._multi_keys[purpose] = {
-                'key': protected_key,
-                'timestamp': time.time(),
-                'salt': None
-            }
-            self._update_last_access()
-
-        return key
-
-    def clear_key_for_purpose(self, purpose: str):
-        if purpose in self._multi_keys:
-            self.secure_memory.wipe(self._multi_keys[purpose]['key'])
-            del self._multi_keys[purpose]
-
-        if self.use_keychain and self.username != "default":
-            self.keychain.delete_key_for_purpose(self.username, purpose)
-
-        self._delete_fallback(f"key_{purpose}")
-
-    def clear(self):
-        if self.encryption_key:
-            self.secure_memory.wipe(self.encryption_key)
-            self.encryption_key = None
-
-        for purpose, key_data in self._multi_keys.items():
-            self.secure_memory.wipe(key_data['key'])
-        self._multi_keys.clear()
-
-        self.key_timestamp = 0.0
-        self._last_access_time = time.time()
-
-    def set_inactivity_timeout(self, seconds: int):
-        self.inactivity_timeout = seconds
-        if self.auto_lock_manager:
-            self.auto_lock_manager.update_config({'inactivity_timeout': seconds})
-
-    def set_username(self, username: str):
-        self.username = username
-
-    def store_auth_data(self, auth_hash: str, salt: bytes, params: dict, use_keychain: bool = True):
-        stored = False
-        if use_keychain and self.use_keychain and self.username != "default":
-            if self.keychain.store_master_password_hash(self.username, auth_hash, salt, params):
-                stored = True
-
-        if not stored:
-            fallback_data = {
-                'auth_hash': auth_hash,
-                'salt': salt.hex(),
-                'params': params,
-                'type': 'auth_data'
-            }
-            self._store_to_fallback('auth_data', fallback_data)
-
-    def get_auth_data(self) -> tuple:
-        if self.use_keychain and self.username != "default":
-            data = self.keychain.get_master_password_hash(self.username)
-            if data:
-                return data.get('auth_hash'), data.get('salt'), data.get('params')
-
-        fallback_data = self._load_from_fallback('auth_data')
-        if fallback_data:
-            return (
-                fallback_data.get('auth_hash'),
-                bytes.fromhex(fallback_data.get('salt', '')),
-                fallback_data.get('params')
-            )
-
-        return None, None, None
-
-    def store_session_data(self, session_data: Dict) -> bool:
-        stored = False
-        if self.use_keychain and self.username != "default":
-            if self.keychain.store_session_data(self.username, session_data):
-                stored = True
-
-        if not stored:
-            fallback_data = {
-                'session_data': session_data,
-                'type': 'session_data'
-            }
-            self._store_to_fallback('session_data', fallback_data)
-            stored = True
-
-        return stored
-
-    def get_session_data(self) -> Optional[Dict]:
-        if self.use_keychain and self.username != "default":
-            data = self.keychain.get_session_data(self.username)
-            if data:
-                return data
-
-        fallback_data = self._load_from_fallback('session_data')
-        if fallback_data:
-            return fallback_data.get('session_data')
-
+                self._put_cache("encryption", key)
+            return key
         return None
 
-    def clear_keychain(self):
-        if self.use_keychain and self.username != "default":
-            self.keychain.delete_credentials(self.username)
+    def delete_encryption_key(self) -> None:
+        self.clear_cache()
+        self._keychain_delete(f"{self.username}:encryption")
 
-    def clear_encryption_key_from_keychain(self):
-        if self.use_keychain and self.username != "default":
-            self.keychain.delete_encryption_key(self.username)
-            self.keychain.delete_derived_key_cache(self.username)
+    def store_key_for_purpose(self, purpose, key: bytes, use_keychain: bool = False) -> bool:
+        purpose_name = getattr(purpose, "value", str(purpose))
+        self._put_cache(purpose_name, key)
+        if use_keychain:
+            self._keychain_set(f"{self.username}:{purpose_name}", key)
+        return True
 
-    def clear_all_fallback_data(self):
-        key_types = ['enc_key', 'auth_data', 'session_data']
-        for key_type in key_types:
-            self._delete_fallback(key_type)
+    def get_key_for_purpose(self, purpose, use_keychain: bool = False, from_keychain: bool | None = None) -> bytes | None:
+        if from_keychain is not None:
+            use_keychain = bool(from_keychain)
+        purpose_name = getattr(purpose, "value", str(purpose))
+        key = self._get_cache(purpose_name)
+        if key is not None:
+            return key
+        if use_keychain:
+            key = self._keychain_get(f"{self.username}:{purpose_name}")
+            if key:
+                self._put_cache(purpose_name, key)
+            return key
+        return None
 
-        for purpose in list(self._multi_keys.keys()):
-            self._delete_fallback(f"key_{purpose}")
+    def store_auth_data(self, auth_hash: str, salt: bytes, params=None, use_keychain: bool = False) -> bool:
+        path = self._metadata_dir / f"{self.username}_auth.json"
+        payload = {"auth_hash": auth_hash, "salt": salt.hex(), "params": params or {}}
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return True
+
+    def get_auth_data(self):
+        path = self._metadata_dir / f"{self.username}_auth.json"
+        if not path.exists():
+            return None, None, {}
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return payload.get("auth_hash"), bytes.fromhex(payload.get("salt", "")), payload.get("params", {})
+        except Exception:
+            return None, None, {}
+
+    def clear_cache(self) -> None:
+        prefix = f"{self.username}:"
+        with self._lock:
+            keys = [name for name in self._cache if name.startswith(prefix)]
+            items = [self._cache.pop(name) for name in keys]
+        for buffer, _, _ in items:
+            buffer.wipe()
+
+
+    def clear(self) -> None:
+        self.clear_cache()
+
+    def clear_all(self) -> None:
+        self.clear_cache()
+
+    def set_cache_options(self, enabled: bool, ttl: int = 3600) -> None:
+        self.cache_enabled = bool(enabled)
+        self.cache_ttl = max(1, int(ttl))
+        if not self.cache_enabled:
+            self.clear_cache()
+
+    def enable_keychain(self, enabled: bool) -> None:
+        self.keychain_enabled = bool(enabled)
+
+    def get_storage_info(self) -> dict:
+        return {
+            "keychain_enabled": self.keychain_enabled,
+            "cache_enabled": self.cache_enabled,
+            "cache_ttl": self.cache_ttl,
+            "plaintext_key_fallback": False,
+        }
+
+
+    def is_keychain_available(self) -> bool:
+        if not self.keychain_enabled:
+            return False
+        try:
+            import keyring
+            backend = keyring.get_keyring()
+            priority = getattr(backend, "priority", 0)
+            return bool(priority and priority > 0)
+        except Exception as exc:
+            self._keychain_error = str(exc)
+            return False
+
+    def get_keychain_error(self):
+        return self._keychain_error
 
     def get_keychain_info(self) -> dict:
-        info = {
-            'available': self.keychain.is_available(),
-            'enabled': self.use_keychain,
-            'backend': self.keychain.get_current_backend(),
-            'supported_backends': self.keychain.get_supported_backends(),
-            'cache_enabled': self.cache_derived_key,
-            'cache_ttl': self.cache_ttl,
-            'fallback_available': True,
-            'fallback_dir': str(self.fallback_dir),
-            'stored_keys': list(self._multi_keys.keys())
+        return {
+            "available": self.is_keychain_available(),
+            "enabled": self.keychain_enabled,
+            "service": self.service_name,
+            "username": self.username,
         }
 
-        if not self.keychain.is_available():
-            info['error'] = self.keychain.get_last_error()
-
-        return info
-
-    def set_cache_options(self, enabled: bool, ttl_seconds: int = 3600):
-        self.cache_derived_key = enabled
-        self.cache_ttl = ttl_seconds
-
-    def get_storage_status(self) -> Dict:
-        status = {
-            'keychain_available': self.keychain.is_available(),
-            'keychain_enabled': self.use_keychain,
-            'fallback_directory': str(self.fallback_dir),
-            'fallback_files_exist': {},
-            'cached_keys': list(self._multi_keys.keys()),
-            'is_locked_by_auto_lock': self.auto_lock_manager.is_locked() if self.auto_lock_manager else False
-        }
-
-        key_types = ['enc_key', 'auth_data', 'session_data']
-        for key_type in key_types:
-            status['fallback_files_exist'][key_type] = self._get_fallback_path(key_type).exists()
-
+    def get_storage_status(self) -> dict:
+        status = self.get_storage_info()
+        status.update({
+            "keychain_available": self.is_keychain_available(),
+            "using_plaintext_fallback": False,
+        })
         return status
 
-    def get_auto_lock_status(self) -> Dict:
-        if self.auto_lock_manager:
-            return self.auto_lock_manager.get_status()
-        return {'is_locked': False}
+    def set_username(self, username: str) -> None:
+        self.clear_cache()
+        self.username = username or "default"
+
+    def set_inactivity_timeout(self, timeout: int) -> None:
+        self.cache_ttl = max(1, int(timeout))
+
+    def clear_keychain(self) -> None:
+        self._keychain_delete(f"{self.username}:encryption")
+
+    def clear_encryption_key_from_keychain(self) -> None:
+        self._keychain_delete(f"{self.username}:encryption")
+
+    def clear_all_fallback_data(self) -> None:
+        return None
+
+    def store_session_data(self, session_data: dict) -> None:
+        self._session_data = dict(session_data or {})
+
+    def get_session_data(self):
+        return dict(self._session_data) if self._session_data else None

@@ -12,8 +12,8 @@ from PyQt6.QtWidgets import (
     QMenuBar, QMenu, QStatusBar, QDialogButtonBox,
     QFrame, QHeaderView, QFileDialog, QSpinBox
 )
-from PyQt6.QtCore import Qt, QSize
-from PyQt6.QtGui import QAction, QFont, QKeySequence
+from PyQt6.QtCore import Qt, QSize, QEvent, QTimer
+from PyQt6.QtGui import QAction, QFont, QKeySequence, QShortcut
 
 try:
     from src.core.state_manager import StateManager
@@ -83,6 +83,10 @@ from src.gui.widgets.secure_table import SecureTable
 from src.gui.widgets.audit_log_viewer import AuditLogViewer
 from src.gui.widgets.entry_dialog import EntryDialog
 from src.gui.settings_dialog import SettingsDialog
+from src.core.security.runtime import SecurityRuntime
+from src.gui.import_export_dialog import ImportExportDialog
+from src.gui.sharing_dialog import SharingDialog
+from src.gui.system_tray import CryptoSafeSystemTray
 
 
 class UnlockDialog(QDialog):
@@ -187,6 +191,11 @@ class CryptoSafeMainWindow(QMainWindow):
         self.current_entries = []
         self.max_attempts = 3
         self.attempts = 0
+        self.security_runtime = None
+        self.tray_icon = None
+        self._shake_points = []
+        self._panic_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Esc"), self)
+        self._panic_shortcut.activated.connect(lambda: self.activate_panic_mode("hotkey"))
 
         self._create_menu()
         self._create_toolbar()
@@ -221,6 +230,13 @@ class CryptoSafeMainWindow(QMainWindow):
         restore_action.triggered.connect(self.restore)
         file_menu.addAction(restore_action)
 
+        export_action = QAction("Export Vault...", self)
+        export_action.triggered.connect(self.export_vault)
+        file_menu.addAction(export_action)
+        import_action = QAction("Import Vault...", self)
+        import_action.triggered.connect(self.import_vault)
+        file_menu.addAction(import_action)
+
         file_menu.addSeparator()
 
         change_password_action = QAction("Change Master Password...", self)
@@ -250,6 +266,10 @@ class CryptoSafeMainWindow(QMainWindow):
         delete_entry_action = QAction("Delete Selected", self)
         delete_entry_action.triggered.connect(self.delete_entry)
         edit_menu.addAction(delete_entry_action)
+
+        share_action = QAction("Share Selected...", self)
+        share_action.triggered.connect(self.share_selected_entry)
+        edit_menu.addAction(share_action)
 
         view_menu = menubar.addMenu("View")
 
@@ -304,6 +324,139 @@ class CryptoSafeMainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.load_entries()
             add_audit_log("PasswordChanged", details="Master password changed", db_path=self.current_db_path)
+
+    def _start_security_runtime(self):
+        if not self.current_db_path or state_manager.is_locked:
+            return
+        if self.security_runtime and self.security_runtime.db_path == str(self.current_db_path):
+            self.security_runtime.unlock_completed()
+            return
+        self._stop_security_runtime()
+        self.security_runtime = SecurityRuntime(
+            self.current_db_path,
+            state_manager,
+            event_bus,
+            hide_windows=self.hide,
+            exit_callback=QApplication.instance().quit,
+        )
+        self.security_runtime.on_lock = None
+        self.security_runtime.start()
+        self._security_ui_timer = QTimer(self)
+        self._security_ui_timer.setInterval(500)
+        self._security_ui_timer.timeout.connect(self._poll_security_state)
+        self._security_ui_timer.start()
+        app = QApplication.instance()
+        if app:
+            app.installEventFilter(self)
+        try:
+            self.security_runtime.verify_audit(limit=1000)
+        except Exception:
+            pass
+        self.tray_icon = CryptoSafeSystemTray(self, self.security_runtime, self)
+        self.tray_icon.update_state(False)
+        self.tray_icon.show()
+
+    def _stop_security_runtime(self):
+        if self._security_ui_timer:
+            self._security_ui_timer.stop()
+            self._security_ui_timer.deleteLater()
+            self._security_ui_timer = None
+        app = QApplication.instance()
+        if app:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        if self.security_runtime:
+            try:
+                self.security_runtime.stop()
+            except Exception:
+                pass
+        self.security_runtime = None
+        if self.tray_icon:
+            self.tray_icon.hide()
+            self.tray_icon.deleteLater()
+        self.tray_icon = None
+
+    def _security_lock_ui(self):
+        if self.tray_icon:
+            self.tray_icon.update_state(True)
+        self._check_lock_state()
+
+    def _poll_security_state(self):
+        if state_manager.is_locked and hasattr(self, "table"):
+            self._security_lock_ui()
+
+    def eventFilter(self, obj, event):
+        if self.security_runtime and not state_manager.is_locked:
+            if event.type() in {
+                QEvent.Type.MouseMove,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.KeyPress,
+                QEvent.Type.FocusIn,
+                QEvent.Type.Wheel,
+            }:
+                self.security_runtime.record_activity(event.type().name)
+            if event.type() == QEvent.Type.MouseMove and obj is self:
+                try:
+                    point = event.globalPosition().toPoint()
+                    self._shake_points.append((point.x(), point.y()))
+                    self._shake_points = self._shake_points[-10:]
+                    if len(self._shake_points) >= 8:
+                        reversals = 0
+                        last_direction = 0
+                        for index in range(1, len(self._shake_points)):
+                            dx = self._shake_points[index][0] - self._shake_points[index - 1][0]
+                            direction = 1 if dx > 30 else -1 if dx < -30 else 0
+                            if direction and last_direction and direction != last_direction:
+                                reversals += 1
+                            if direction:
+                                last_direction = direction
+                        if reversals >= 4:
+                            self._shake_points.clear()
+                            QTimer.singleShot(0, lambda: self.activate_panic_mode("mouse-shake"))
+                except Exception:
+                    pass
+        return super().eventFilter(obj, event)
+
+    def activate_panic_mode(self, reason="manual"):
+        if not self.security_runtime:
+            return
+        self.security_runtime.panic(reason)
+        if self.tray_icon:
+            self.tray_icon.update_state(True)
+        self._check_lock_state()
+
+    def export_vault(self):
+        if state_manager.is_locked or not self.current_db_path:
+            QMessageBox.warning(self, "Warning", "Please unlock the vault first")
+            return
+        dialog = ImportExportDialog(self, self.current_db_path, mode="export")
+        dialog.exec()
+
+    def import_vault(self):
+        if state_manager.is_locked or not self.current_db_path:
+            QMessageBox.warning(self, "Warning", "Please unlock the vault first")
+            return
+        dialog = ImportExportDialog(self, self.current_db_path, mode="import")
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.load_entries()
+
+    def share_selected_entry(self):
+        if state_manager.is_locked or not self.current_db_path:
+            QMessageBox.warning(self, "Warning", "Please unlock the vault first")
+            return
+        if not hasattr(self, "table"):
+            return
+        selected_ids = self.table.get_selected_entry_ids()
+        if len(selected_ids) != 1:
+            QMessageBox.warning(self, "Share", "Select exactly one entry to share")
+            return
+        entry = self.get_entry_by_id(selected_ids[0])
+        if not entry:
+            QMessageBox.warning(self, "Share", "Entry not found")
+            return
+        SharingDialog(self, self.current_db_path, entry).exec()
 
     def _create_toolbar(self):
         toolbar = self.addToolBar("Main")
@@ -449,25 +602,34 @@ class CryptoSafeMainWindow(QMainWindow):
     def copy_username_from_item(self, item):
         username = item.data(1, Qt.ItemDataRole.UserRole)
         if username:
-            QApplication.clipboard().setText(username)
-            self.status_bar.showMessage(f"Copied username: {username}", 2000)
-            add_audit_log("UsernameCopied", item.data(0, Qt.ItemDataRole.UserRole), "Username copied to clipboard",
-                          db_path=self.current_db_path)
-
+            entry_id = item.data(0, Qt.ItemDataRole.UserRole)
+            if self.security_runtime:
+                self.security_runtime.clipboard.copy_username(username, entry_id)
+                timeout = self.security_runtime.clipboard._configured_timeout()
+                self.status_bar.showMessage(f"Username copied securely ({timeout}s timeout)", 2000)
+            else:
+                QApplication.clipboard().setText(username)
+            add_audit_log("UsernameCopied", entry_id, "Username copied to clipboard", db_path=self.current_db_path)
     def copy_password_from_item(self, item):
         password = item.data(3, Qt.ItemDataRole.UserRole)
         if password:
-            QApplication.clipboard().setText(password)
-            self.status_bar.showMessage(f"Password copied to clipboard (will clear in 15 seconds)", 2000)
-            add_audit_log("PasswordCopied", item.data(0, Qt.ItemDataRole.UserRole), "Password copied to clipboard",
-                          db_path=self.current_db_path)
-
+            entry_id = item.data(0, Qt.ItemDataRole.UserRole)
+            if self.security_runtime:
+                self.security_runtime.clipboard.copy_password(password, entry_id)
+                timeout = self.security_runtime.clipboard._configured_timeout()
+                self.status_bar.showMessage(f"Password copied securely (will clear in {timeout} seconds)", 2500)
+            else:
+                QApplication.clipboard().setText(password)
+            add_audit_log("PasswordCopied", entry_id, "Password copied to clipboard", db_path=self.current_db_path)
     def copy_url_from_item(self, item):
         url = item.data(2, Qt.ItemDataRole.UserRole)
         if url:
-            QApplication.clipboard().setText(url)
-            self.status_bar.showMessage(f"Copied URL: {url}", 2000)
-
+            entry_id = item.data(0, Qt.ItemDataRole.UserRole)
+            if self.security_runtime:
+                self.security_runtime.clipboard.copy_text(url, "url", entry_id)
+            else:
+                QApplication.clipboard().setText(url)
+            self.status_bar.showMessage("URL copied to clipboard", 2000)
     def edit_entry_from_item(self, item):
         if not item:
             QMessageBox.warning(self, "Warning", "Please select an entry to edit")
@@ -590,13 +752,14 @@ class CryptoSafeMainWindow(QMainWindow):
             msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Copy)
             copy_btn = msg.button(QMessageBox.StandardButton.Copy)
             copy_btn.setText("Copy to Clipboard")
-
             if msg.exec() == QMessageBox.StandardButton.Copy:
-                QApplication.clipboard().setText(password)
-                self.status_bar.showMessage("Password copied to clipboard", 2000)
-                add_audit_log("PasswordCopied", item.data(0, Qt.ItemDataRole.UserRole), "Password shown and copied",
-                              db_path=self.current_db_path)
-
+                entry_id = item.data(0, Qt.ItemDataRole.UserRole)
+                if self.security_runtime:
+                    self.security_runtime.clipboard.copy_password(password, entry_id)
+                else:
+                    QApplication.clipboard().setText(password)
+                self.status_bar.showMessage("Password copied securely", 2000)
+                add_audit_log("PasswordCopied", entry_id, "Password shown and copied", db_path=self.current_db_path)
     def load_entries(self):
         if not self.current_db_path or not os.path.exists(self.current_db_path):
             return
@@ -650,6 +813,7 @@ class CryptoSafeMainWindow(QMainWindow):
                 state_manager.current_user = "user"
                 event_bus.publish("UserLoggedIn", {"user": "user"})
                 add_audit_log("UserLoggedIn", details="User unlocked vault", db_path=self.current_db_path)
+                self._start_security_runtime()
                 self._check_lock_state()
             else:
                 self.attempts += 1
@@ -701,6 +865,7 @@ class CryptoSafeMainWindow(QMainWindow):
                 state_manager.current_user = "user"
 
                 add_audit_log("VaultCreated", details=f"New vault created at {db_path}", db_path=db_path)
+                self._start_security_runtime()
 
                 QMessageBox.information(self, "Success", f"Vault created successfully!\nLocation: {db_path}")
                 self._check_lock_state()
@@ -709,11 +874,15 @@ class CryptoSafeMainWindow(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Failed to create database:\n{str(e)}")
 
     def lock_vault(self):
-        state_manager.is_locked = True
-        state_manager.current_user = None
-        add_audit_log("UserLoggedOut", details="User locked vault", db_path=self.current_db_path)
+        if self.current_db_path and not state_manager.is_locked:
+            add_audit_log("UserLoggedOut", details="User locked vault", db_path=self.current_db_path)
+        if self.security_runtime:
+            self.security_runtime.lock("manual")
+        else:
+            state_manager.lock()
+        if self.tray_icon:
+            self.tray_icon.update_state(True)
         self._check_lock_state()
-
     def new_vault(self):
         path = QFileDialog.getSaveFileName(self, "Create New Vault", os.path.expanduser("~"), "SQLite DB (*.db)")[0]
         if path:
@@ -731,11 +900,13 @@ class CryptoSafeMainWindow(QMainWindow):
                     state_manager.is_locked = False
                     state_manager.current_user = "user"
                     add_audit_log("VaultCreated", details=f"New vault created at {path}", db_path=path)
+                    self._start_security_runtime()
                     self._check_lock_state()
                 except Exception as e:
                     QMessageBox.critical(self, "Error", f"Failed to create vault:\n{str(e)}")
 
     def open_vault(self):
+        self._stop_security_runtime()
         path = QFileDialog.getOpenFileName(self, "Open Vault", os.path.expanduser("~"), "SQLite DB (*.db)")[0]
         if path:
             self.current_db_path = path
@@ -932,9 +1103,9 @@ class CryptoSafeMainWindow(QMainWindow):
         viewer.exec()
 
     def show_settings(self):
-        dialog = SettingsDialog(self)
-        dialog.exec()
-
+        dialog = SettingsDialog(self, db_path=self.current_db_path)
+        if dialog.exec() == QDialog.DialogCode.Accepted and self.security_runtime:
+            self.security_runtime.reload_settings()
     def show_about(self):
         QMessageBox.about(
             self, "About CryptoSafe Manager",
@@ -942,6 +1113,17 @@ class CryptoSafeMainWindow(QMainWindow):
             "A secure password manager with modular architecture.\n"
             "Developed as a laboratory work project."
         )
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            try:
+                from src.database.db import get_setting
+                minimize_to_tray = bool(get_setting("minimize_to_tray", self.current_db_path)) if self.current_db_path else False
+            except Exception:
+                minimize_to_tray = False
+            if minimize_to_tray and self.tray_icon:
+                QTimer.singleShot(0, self.hide)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_P and event.modifiers() == (
@@ -953,19 +1135,17 @@ class CryptoSafeMainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.current_db_path and not state_manager.is_locked:
             add_audit_log("ApplicationClosed", details="User closed application", db_path=self.current_db_path)
-
         reply = QMessageBox.question(
-            self, "Quit",
-            "Do you want to quit CryptoSafe?",
+            self, "Quit", "Do you want to quit CryptoSafe?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
+            QMessageBox.StandardButton.No,
         )
-
         if reply == QMessageBox.StandardButton.Yes:
+            self._stop_security_runtime()
+            state_manager.lock()
             event.accept()
         else:
             event.ignore()
-
 
 def main():
     app = QApplication(sys.argv)

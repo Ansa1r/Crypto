@@ -1,427 +1,171 @@
-import json
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
 import uuid
-from datetime import datetime
-from typing import Dict, List, Optional, Any
-from src.database.db import get_connection
-from src.core.vault.encryption_service import EncryptionService
+from urllib.parse import urlparse
+from datetime import datetime, timedelta
+
 from src.core.events import EventBus
+from src.core.vault.encryption_service import EncryptionService
+from src.core.vault.search_service import SearchService
 
 
 class EntryManager:
-    def __init__(self, db_path: str, key_manager, event_bus: EventBus = None):
+    def __init__(self, db_path, key_manager, event_bus: EventBus | None = None):
         self.db_path = db_path
         self.key_manager = key_manager
         self.event_bus = event_bus or EventBus()
-        self.encryption_service = EncryptionService(key_manager)
+        self.encryption = EncryptionService(key_manager)
+        self.search_service = SearchService()
 
-    def create_entry(self, data: Dict[str, Any]) -> str:
+    def _connect(self):
+        from src.database.db import get_connection
+        return get_connection(self.db_path)
+
+    def _prepare(self, data: dict, existing: dict | None = None) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("Invalid entry data")
+        payload = dict(existing or {})
+        payload.update(data)
+        title = str(payload.get("title") or "").strip()
+        password = str(payload.get("password") or "")
+        if not title:
+            raise ValueError("Title is required")
+        if not password:
+            raise ValueError("Password is required")
+        payload["title"] = title
+        payload["username"] = str(payload.get("username") or "")
+        payload["password"] = password
+        payload["url"] = str(payload.get("url") or "")
+        payload["notes"] = str(payload.get("notes") or "")
+        payload["tags"] = payload.get("tags") or ""
+        payload["category"] = str(payload.get("category") or "General")
+        parsed_url = urlparse(payload["url"]) if payload["url"] else None
+        payload["favicon_url"] = f"{parsed_url.scheme}://{parsed_url.netloc}/favicon.ico" if parsed_url and parsed_url.scheme and parsed_url.netloc else ""
+        payload.setdefault("totp_secret", None)
+        payload.setdefault("sharing_metadata", {})
+        return payload
+
+    def _tag_index(self, tags) -> str:
+        if isinstance(tags, str):
+            values = [item.strip() for item in tags.replace(";", ",").split(",") if item.strip()]
+        else:
+            values = [str(item).strip() for item in (tags or []) if str(item).strip()]
+        key = self.key_manager.get_encryption_key()
+        tokens = []
+        for value in sorted(set(item.casefold() for item in values)):
+            token = hmac.new(key, b"tag-index\0" + value.encode("utf-8"), hashlib.sha256).hexdigest()
+            tokens.append(token)
+        return ";".join(tokens)
+
+    def create_entry(self, data_dict: dict) -> str:
+        payload = self._prepare(data_dict)
         entry_id = str(uuid.uuid4())
         now = datetime.now().isoformat()
-
-        payload = {
-            'id': entry_id,
-            'title': data.get('title', ''),
-            'username': data.get('username', ''),
-            'password': data.get('password', ''),
-            'url': data.get('url', ''),
-            'notes': data.get('notes', ''),
-            'tags': data.get('tags', ''),
-            'created_at': now,
-            'updated_at': now,
-            'version': 1
-        }
-
-        try:
-            encrypted_data = self.encryption_service.encrypt_entry(payload)
-        except Exception as e:
-            raise ValueError(f"Encryption failed: {str(e)}")
-
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
+        payload["id"] = entry_id
+        payload["created_at"] = now
+        payload["updated_at"] = now
+        payload["version"] = 1
+        encrypted = self.encryption.encrypt_entry(payload)
+        tags_index = self._tag_index(payload.get("tags"))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                cursor.execute("""
-                    INSERT INTO vault_entries (id, encrypted_data, created_at, updated_at)
-                    VALUES (?, ?, ?, ?)
-                """, (entry_id, encrypted_data, now, now))
+                conn.execute(
+                    "INSERT INTO vault_entries(id, encrypted_data, created_at, updated_at, tags, tags_index) VALUES (?, ?, ?, ?, ?, ?)",
+                    (entry_id, encrypted, now, now, tags_index, tags_index),
+                )
                 conn.commit()
-            except Exception as e:
+            except Exception:
                 conn.rollback()
-                raise ValueError(f"Database error: {str(e)}")
-
-        if self.event_bus:
-            self.event_bus.publish('EntryCreated', {'entry_id': entry_id, 'title': data.get('title', '')})
-
+                raise RuntimeError("Entry could not be created")
+        self.event_bus.publish("EntryCreated", {"entry_id": entry_id})
         return entry_id
 
-    def get_entry(self, entry_id: str) -> Optional[Dict[str, Any]]:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT encrypted_data FROM vault_entries WHERE id = ?", (entry_id,))
-            row = cursor.fetchone()
-
-            if not row:
-                return None
-
-            encrypted_data = row['encrypted_data']
-            return self.encryption_service.decrypt_entry(encrypted_data)
-
-    def get_all_entries(self) -> List[Dict[str, Any]]:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, encrypted_data, created_at, updated_at FROM vault_entries ORDER BY title")
-            rows = cursor.fetchall()
-
-            entries = []
-            for row in rows:
-                entry = self.encryption_service.decrypt_entry(row['encrypted_data'])
-                if entry:
-                    entries.append(entry)
-            return entries
-
-    def update_entry(self, entry_id: str, data: Dict[str, Any]) -> bool:
-        existing = self.get_entry(entry_id)
-        if not existing:
-            return False
-
-        now = datetime.now().isoformat()
-
-        payload = {
-            'id': entry_id,
-            'title': data.get('title', existing.get('title', '')),
-            'username': data.get('username', existing.get('username', '')),
-            'password': data.get('password', existing.get('password', '')),
-            'url': data.get('url', existing.get('url', '')),
-            'notes': data.get('notes', existing.get('notes', '')),
-            'tags': data.get('tags', existing.get('tags', '')),
-            'created_at': existing.get('created_at', now),
-            'updated_at': now,
-            'version': existing.get('version', 1) + 1
-        }
-
+    def get_entry(self, entry_id: str) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("SELECT encrypted_data FROM vault_entries WHERE id = ?", (entry_id,)).fetchone()
+        if row is None:
+            raise ValueError("Entry is unavailable")
         try:
-            encrypted_data = self.encryption_service.encrypt_entry(payload)
-        except Exception as e:
-            raise ValueError(f"Encryption failed: {str(e)}")
+            return self.encryption.decrypt_entry(row["encrypted_data"])
+        except Exception:
+            raise ValueError("Entry is unavailable")
 
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
+    def get_all_entries(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT encrypted_data FROM vault_entries ORDER BY updated_at DESC").fetchall()
+        entries = []
+        for row in rows:
             try:
-                cursor.execute("""
-                    UPDATE vault_entries 
-                    SET encrypted_data = ?, updated_at = ?
-                    WHERE id = ?
-                """, (encrypted_data, now, entry_id))
-                if cursor.rowcount == 0:
+                entries.append(self.encryption.decrypt_entry(row["encrypted_data"]))
+            except Exception:
+                continue
+        entries.sort(key=lambda item: str(item.get("title", "")).casefold())
+        return entries
+
+    def update_entry(self, entry_id: str, data_dict: dict) -> bool:
+        try:
+            existing = self.get_entry(entry_id)
+        except ValueError:
+            return False
+        payload = self._prepare(data_dict, existing)
+        now = datetime.now().isoformat()
+        payload["id"] = existing.get("id", entry_id)
+        payload["created_at"] = existing.get("created_at", now)
+        payload["updated_at"] = now
+        payload["version"] = int(existing.get("version", 1)) + 1
+        encrypted = self.encryption.encrypt_entry(payload)
+        tags_index = self._tag_index(payload.get("tags"))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = conn.execute(
+                    "UPDATE vault_entries SET encrypted_data = ?, updated_at = ?, tags = ?, tags_index = ? WHERE id = ?",
+                    (encrypted, now, tags_index, tags_index, entry_id),
+                )
+                if cursor.rowcount != 1:
                     conn.rollback()
                     return False
                 conn.commit()
-            except Exception as e:
+            except Exception:
                 conn.rollback()
-                raise ValueError(f"Database error: {str(e)}")
-
-        if self.event_bus:
-            self.event_bus.publish('EntryUpdated', {'entry_id': entry_id, 'title': payload['title']})
-
+                raise RuntimeError("Entry could not be updated")
+        self.event_bus.publish("EntryUpdated", {"entry_id": entry_id})
         return True
 
     def delete_entry(self, entry_id: str, soft_delete: bool = True) -> bool:
-        existing = self.get_entry(entry_id)
-        if not existing:
-            return False
-
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
+                row = conn.execute("SELECT encrypted_data FROM vault_entries WHERE id = ?", (entry_id,)).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return False
                 if soft_delete:
-                    now = datetime.now().isoformat()
-                    deleted_id = str(uuid.uuid4())
-                    try:
-                        encrypted_existing = self.encryption_service.encrypt_entry(existing)
-                    except Exception as e:
-                        conn.rollback()
-                        raise ValueError(f"Encryption failed for soft delete: {str(e)}")
-
-                    cursor.execute("""
-                        INSERT INTO deleted_entries (id, original_id, title, deleted_data, deleted_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                    """, (
-                        deleted_id,
-                        entry_id,
-                        existing.get('title', ''),
-                        encrypted_existing,
-                        now,
-                        datetime.now().timestamp() + 2592000
-                    ))
-                    cursor.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
-                else:
-                    cursor.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
-
-                if cursor.rowcount == 0 and not soft_delete:
-                    conn.rollback()
-                    return False
+                    deleted_at = datetime.now()
+                    expires_at = (deleted_at + timedelta(days=30)).timestamp()
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_entries(id, original_id, title, deleted_data, deleted_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (str(uuid.uuid4()), entry_id, "", row["encrypted_data"], deleted_at.isoformat(), expires_at),
+                    )
+                conn.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
                 conn.commit()
-            except Exception as e:
+            except Exception:
                 conn.rollback()
-                raise ValueError(f"Database error during delete: {str(e)}")
-
-        if self.event_bus:
-            self.event_bus.publish('EntryDeleted', {'entry_id': entry_id, 'title': existing.get('title', '')})
-
+                raise RuntimeError("Entry could not be deleted")
+        self.event_bus.publish("EntryDeleted", {"entry_id": entry_id, "soft_delete": soft_delete})
         return True
 
-    def restore_entry(self, entry_id: str) -> bool:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SELECT original_id, deleted_data FROM deleted_entries WHERE original_id = ?",
-                               (entry_id,))
-                row = cursor.fetchone()
+    def search_entries(self, query: str, **filters) -> list[dict]:
+        entries = self.get_all_entries()
+        return self.search_service.search(entries, query, **filters)
 
-                if not row:
-                    return False
-
-                entry = self.encryption_service.decrypt_entry(row['deleted_data'])
-                if not entry:
-                    conn.rollback()
-                    return False
-
-                now = datetime.now().isoformat()
-                entry['updated_at'] = now
-
-                try:
-                    encrypted_data = self.encryption_service.encrypt_entry(entry)
-                except Exception as e:
-                    conn.rollback()
-                    raise ValueError(f"Encryption failed during restore: {str(e)}")
-
-                cursor.execute("""
-                    INSERT INTO vault_entries (id, encrypted_data, created_at, updated_at)
-                    VALUES (?, ?, ?, ?)
-                """, (entry_id, encrypted_data, entry.get('created_at', now), now))
-                cursor.execute("DELETE FROM deleted_entries WHERE original_id = ?", (entry_id,))
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                raise ValueError(f"Database error during restore: {str(e)}")
-
-        if self.event_bus:
-            self.event_bus.publish('EntryRestored', {'entry_id': entry_id})
-
-        return True
-
-    def delete_multiple_entries(self, entry_ids: List[str], soft_delete: bool = True) -> Dict[str, Any]:
-        success_count = 0
-        failed_ids = []
-
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                for entry_id in entry_ids:
-                    existing = self.get_entry(entry_id)
-                    if not existing:
-                        failed_ids.append(entry_id)
-                        continue
-
-                    if soft_delete:
-                        now = datetime.now().isoformat()
-                        deleted_id = str(uuid.uuid4())
-                        try:
-                            encrypted_existing = self.encryption_service.encrypt_entry(existing)
-                        except Exception:
-                            failed_ids.append(entry_id)
-                            continue
-
-                        cursor.execute("""
-                            INSERT INTO deleted_entries (id, original_id, title, deleted_data, deleted_at, expires_at)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        """, (
-                            deleted_id,
-                            entry_id,
-                            existing.get('title', ''),
-                            encrypted_existing,
-                            now,
-                            datetime.now().timestamp() + 2592000
-                        ))
-                        cursor.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
-                    else:
-                        cursor.execute("DELETE FROM vault_entries WHERE id = ?", (entry_id,))
-
-                    if cursor.rowcount > 0 or soft_delete:
-                        success_count += 1
-                        if self.event_bus:
-                            self.event_bus.publish('EntryDeleted',
-                                                   {'entry_id': entry_id, 'title': existing.get('title', '')})
-                    else:
-                        failed_ids.append(entry_id)
-
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                raise ValueError(f"Database error during batch delete: {str(e)}")
-
-        return {
-            'success_count': success_count,
-            'failed_ids': failed_ids,
-            'total': len(entry_ids)
-        }
-
-    def create_multiple_entries(self, entries_data: List[Dict[str, Any]]) -> Dict[str, Any]:
-        success_count = 0
-        failed_entries = []
-
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                for data in entries_data:
-                    entry_id = str(uuid.uuid4())
-                    now = datetime.now().isoformat()
-
-                    payload = {
-                        'id': entry_id,
-                        'title': data.get('title', ''),
-                        'username': data.get('username', ''),
-                        'password': data.get('password', ''),
-                        'url': data.get('url', ''),
-                        'notes': data.get('notes', ''),
-                        'tags': data.get('tags', ''),
-                        'created_at': now,
-                        'updated_at': now,
-                        'version': 1
-                    }
-
-                    try:
-                        encrypted_data = self.encryption_service.encrypt_entry(payload)
-                    except Exception:
-                        failed_entries.append({'title': data.get('title', 'Unknown'), 'error': 'Encryption failed'})
-                        continue
-
-                    cursor.execute("""
-                        INSERT INTO vault_entries (id, encrypted_data, created_at, updated_at)
-                        VALUES (?, ?, ?, ?)
-                    """, (entry_id, encrypted_data, now, now))
-
-                    success_count += 1
-                    if self.event_bus:
-                        self.event_bus.publish('EntryCreated', {'entry_id': entry_id, 'title': data.get('title', '')})
-
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                raise ValueError(f"Database error during batch create: {str(e)}")
-
-        return {
-            'success_count': success_count,
-            'failed_entries': failed_entries,
-            'total': len(entries_data)
-        }
-
-    def update_multiple_entries(self, updates: List[Dict[str, Any]]) -> Dict[str, Any]:
-        success_count = 0
-        failed_updates = []
-
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                for update_data in updates:
-                    entry_id = update_data.get('id')
-                    if not entry_id:
-                        failed_updates.append({'id': None, 'error': 'No entry ID provided'})
-                        continue
-
-                    existing = self.get_entry(entry_id)
-                    if not existing:
-                        failed_updates.append({'id': entry_id, 'error': 'Entry not found'})
-                        continue
-
-                    now = datetime.now().isoformat()
-
-                    payload = {
-                        'id': entry_id,
-                        'title': update_data.get('title', existing.get('title', '')),
-                        'username': update_data.get('username', existing.get('username', '')),
-                        'password': update_data.get('password', existing.get('password', '')),
-                        'url': update_data.get('url', existing.get('url', '')),
-                        'notes': update_data.get('notes', existing.get('notes', '')),
-                        'tags': update_data.get('tags', existing.get('tags', '')),
-                        'created_at': existing.get('created_at', now),
-                        'updated_at': now,
-                        'version': existing.get('version', 1) + 1
-                    }
-
-                    try:
-                        encrypted_data = self.encryption_service.encrypt_entry(payload)
-                    except Exception as e:
-                        failed_updates.append({'id': entry_id, 'error': f'Encryption failed: {str(e)}'})
-                        continue
-
-                    cursor.execute("""
-                        UPDATE vault_entries 
-                        SET encrypted_data = ?, updated_at = ?
-                        WHERE id = ?
-                    """, (encrypted_data, now, entry_id))
-
-                    if cursor.rowcount > 0:
-                        success_count += 1
-                        if self.event_bus:
-                            self.event_bus.publish('EntryUpdated', {'entry_id': entry_id, 'title': payload['title']})
-                    else:
-                        failed_updates.append({'id': entry_id, 'error': 'Update failed'})
-
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                raise ValueError(f"Database error during batch update: {str(e)}")
-
-        return {
-            'success_count': success_count,
-            'failed_updates': failed_updates,
-            'total': len(updates)
-        }
-
-    def get_entry_count(self) -> int:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM vault_entries")
-            result = cursor.fetchone()
-            return result[0] if result else 0
-
-    def entry_exists(self, entry_id: str) -> bool:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM vault_entries WHERE id = ? LIMIT 1", (entry_id,))
-            return cursor.fetchone() is not None
-
-    def get_deleted_entries(self, limit: int = 100) -> List[Dict[str, Any]]:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, original_id, title, deleted_at, expires_at 
-                FROM deleted_entries 
-                ORDER BY deleted_at DESC 
-                LIMIT ?
-            """, (limit,))
-            rows = cursor.fetchall()
-
-            deleted_entries = []
-            for row in rows:
-                deleted_entries.append({
-                    'id': row['id'],
-                    'original_id': row['original_id'],
-                    'title': row['title'],
-                    'deleted_at': row['deleted_at'],
-                    'expires_at': row['expires_at']
-                })
-            return deleted_entries
-
-    def permanently_delete_expired(self) -> int:
-        with get_connection(self.db_path) as conn:
-            cursor = conn.cursor()
-            try:
-                current_time = datetime.now().timestamp()
-                cursor.execute("DELETE FROM deleted_entries WHERE expires_at < ?", (current_time,))
-                deleted_count = cursor.rowcount
-                conn.commit()
-                return deleted_count
-            except Exception as e:
-                conn.rollback()
-                raise ValueError(f"Database error during cleanup: {str(e)}")
+    def cleanup_deleted_entries(self) -> int:
+        now = time.time()
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM deleted_entries WHERE expires_at < ?", (now,))
+            conn.commit()
+            return int(cursor.rowcount)

@@ -1,16 +1,26 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+from enum import Enum
+from typing import Dict, Tuple
+
 from argon2 import PasswordHasher, Type
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+from argon2.low_level import hash_secret_raw
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
-import secrets
-import hashlib
-from enum import Enum
-from typing import Optional, Dict, Tuple
-from src.core.crypto.password_validator import PasswordValidator
-from src.core.crypto.parameter_validator import ParameterValidator
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+try:
+    from src.core.crypto.password_validator import PasswordValidator
+except Exception:
+    PasswordValidator = None
+
+try:
+    from src.core.crypto.parameter_validator import ParameterValidator
+except Exception:
+    ParameterValidator = None
 
 
 class KeyType(Enum):
@@ -35,320 +45,209 @@ class KeyPurpose(Enum):
     SESSION_KEY = "session_key"
 
 
+class _FallbackPasswordValidator:
+    COMMON = {
+        "password", "password123", "qwerty", "qwerty123", "admin", "letmein",
+        "welcome", "123456789", "1234567890", "iloveyou"
+    }
+
+    def __init__(self):
+        self.min_length = 12
+        self.require_uppercase = True
+        self.require_lowercase = True
+        self.require_digits = True
+        self.require_symbols = True
+
+    def validate(self, password: str):
+        errors = []
+        if len(password) < self.min_length:
+            errors.append(f"Password must contain at least {self.min_length} characters")
+        if self.require_uppercase and not any(char.isupper() for char in password):
+            errors.append("Password must contain an uppercase letter")
+        if self.require_lowercase and not any(char.islower() for char in password):
+            errors.append("Password must contain a lowercase letter")
+        if self.require_digits and not any(char.isdigit() for char in password):
+            errors.append("Password must contain a digit")
+        if self.require_symbols and not any(not char.isalnum() for char in password):
+            errors.append("Password must contain a special character")
+        if password.lower() in self.COMMON:
+            errors.append("Password is too common")
+        return not errors, errors
+
+    def get_strength_score(self, password: str) -> int:
+        score = 0
+        score += len(password) >= 12
+        score += len(password) >= 16
+        score += any(char.isupper() for char in password) and any(char.islower() for char in password)
+        score += any(char.isdigit() for char in password) and any(not char.isalnum() for char in password)
+        return min(int(score), 4)
+
+    @staticmethod
+    def get_strength_label(score: int) -> str:
+        labels = ["Very Weak", "Weak", "Fair", "Strong", "Very Strong"]
+        return labels[max(0, min(4, int(score)))]
+
+
 class KeyDerivation:
     def __init__(self, config=None):
         config = config or {}
+        self.argon2_time = int(config.get("argon2_time", config.get("argon2_time_cost", 3)))
+        self.argon2_memory = int(config.get("argon2_memory", config.get("argon2_memory_cost", 65536)))
+        self.argon2_parallelism = int(config.get("argon2_parallelism", 4))
+        self.pbkdf2_iterations = int(config.get("pbkdf2_iterations", 600000))
+        if self.pbkdf2_iterations < 100000:
+            self.pbkdf2_iterations = 100000
+        self.password_validator = PasswordValidator() if PasswordValidator else _FallbackPasswordValidator()
+        self.parameter_validator = ParameterValidator() if ParameterValidator else None
+        self._rebuild_hasher()
 
-        self.password_validator = PasswordValidator()
-        self.parameter_validator = ParameterValidator()
-
-        self.argon2_time = config.get('argon2_time', 3)
-        self.argon2_memory = config.get('argon2_memory', 65536)
-        self.argon2_parallelism = config.get('argon2_parallelism', 4)
-        self.pbkdf2_iterations = config.get('pbkdf2_iterations', 600000)
-
-        is_valid, errors = self.parameter_validator.validate_combined_params(
-            self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
-        )
-
-        if not is_valid:
-            safe_defaults = self.parameter_validator.get_safe_defaults()
-            self.argon2_time = safe_defaults['argon2_time']
-            self.argon2_memory = safe_defaults['argon2_memory']
-            self.argon2_parallelism = safe_defaults['argon2_parallelism']
-            self.pbkdf2_iterations = safe_defaults['pbkdf2_iterations']
-
+    def _rebuild_hasher(self) -> None:
         self.auth_hasher = PasswordHasher(
             time_cost=self.argon2_time,
             memory_cost=self.argon2_memory,
             parallelism=self.argon2_parallelism,
             hash_len=32,
             salt_len=16,
-            type=Type.ID
+            type=Type.ID,
         )
-
-        self._key_derivations = {
-            KeyType.ENCRYPTION: self._derive_encryption_key,
-            KeyType.AUTHENTICATION: self._derive_authentication_key,
-            KeyType.AUDIT_SIGNING: self._derive_audit_signing_key,
-            KeyType.SHARING: self._derive_sharing_key,
-            KeyType.TOTP: self._derive_totp_key,
-            KeyType.BACKUP: self._derive_backup_key,
-            KeyType.SESSION: self._derive_session_key
-        }
 
     def update_settings(self, config):
-        new_argon2_time = config.get('argon2_time', self.argon2_time)
-        new_argon2_memory = config.get('argon2_memory', self.argon2_memory)
-        new_argon2_parallelism = config.get('argon2_parallelism', self.argon2_parallelism)
-        new_pbkdf2_iterations = config.get('pbkdf2_iterations', self.pbkdf2_iterations)
-
-        is_valid, errors = self.parameter_validator.validate_combined_params(
-            new_argon2_time, new_argon2_memory, new_argon2_parallelism, new_pbkdf2_iterations
-        )
-
-        if is_valid:
-            self.argon2_time = new_argon2_time
-            self.argon2_memory = new_argon2_memory
-            self.argon2_parallelism = new_argon2_parallelism
-            self.pbkdf2_iterations = new_pbkdf2_iterations
-        else:
-            raise ValueError(f"Invalid parameters: {', '.join(errors)}")
-
-        self.auth_hasher = PasswordHasher(
-            time_cost=self.argon2_time,
-            memory_cost=self.argon2_memory,
-            parallelism=self.argon2_parallelism,
-            hash_len=32,
-            salt_len=16,
-            type=Type.ID
-        )
+        self.argon2_time = int(config.get("argon2_time", config.get("argon2_time_cost", self.argon2_time)))
+        self.argon2_memory = int(config.get("argon2_memory", config.get("argon2_memory_cost", self.argon2_memory)))
+        self.argon2_parallelism = int(config.get("argon2_parallelism", self.argon2_parallelism))
+        self.pbkdf2_iterations = max(100000, int(config.get("pbkdf2_iterations", self.pbkdf2_iterations)))
+        if self.parameter_validator:
+            valid, errors = self.parameter_validator.validate_combined_params(
+                self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
+            )
+            if not valid:
+                raise ValueError(f"Invalid parameters: {', '.join(errors)}")
+        self._rebuild_hasher()
 
     def update_password_policy(self, min_length=12, require_uppercase=True, require_lowercase=True, require_digits=True,
                                require_symbols=True, check_common=True):
-        self.password_validator.min_length = min_length
-        self.password_validator.require_uppercase = require_uppercase
-        self.password_validator.require_lowercase = require_lowercase
-        self.password_validator.require_digits = require_digits
-        self.password_validator.require_symbols = require_symbols
+        self.password_validator.min_length = int(min_length)
+        self.password_validator.require_uppercase = bool(require_uppercase)
+        self.password_validator.require_lowercase = bool(require_lowercase)
+        self.password_validator.require_digits = bool(require_digits)
+        self.password_validator.require_symbols = bool(require_symbols)
+        if hasattr(self.password_validator, "check_common"):
+            self.password_validator.check_common = bool(check_common)
 
     def validate_password_strength(self, password: str) -> tuple:
         return self.password_validator.validate(password)
 
     def get_password_strength(self, password: str) -> int:
-        return self.password_validator.get_strength_score(password)
+        return int(self.password_validator.get_strength_score(password))
 
     def create_auth_hash(self, password: str):
-        is_valid, errors = self.validate_password_strength(password)
-        if not is_valid:
+        valid, errors = self.validate_password_strength(password)
+        if not valid:
             raise ValueError(f"Password does not meet requirements: {', '.join(errors)}")
-
-        hash_str = self.auth_hasher.hash(password)
-        salt = secrets.token_bytes(16)
-        return hash_str, salt
+        return self.auth_hasher.hash(password), secrets.token_bytes(16)
 
     def verify_password(self, password: str, stored_hash: str) -> bool:
         try:
-            return self.auth_hasher.verify(stored_hash, password)
+            parts = stored_hash.split("$")
+            if len(parts) < 6 or parts[1] != "argon2id":
+                secrets.compare_digest(hashlib.sha256(password.encode()).digest(), secrets.token_bytes(32))
+                return False
+            version = int(parts[2].split("=", 1)[1])
+            params = dict(item.split("=", 1) for item in parts[3].split(","))
+            salt = base64.b64decode(parts[4] + "=" * (-len(parts[4]) % 4))
+            expected = base64.b64decode(parts[5] + "=" * (-len(parts[5]) % 4))
+            actual = hash_secret_raw(
+                secret=password.encode("utf-8"),
+                salt=salt,
+                time_cost=int(params["t"]),
+                memory_cost=int(params["m"]),
+                parallelism=int(params["p"]),
+                hash_len=len(expected),
+                type=Type.ID,
+                version=version,
+            )
+            return secrets.compare_digest(actual, expected)
         except Exception:
-            secrets.compare_digest(b'dummy', b'dummy')
+            dummy = hashlib.sha256(password.encode("utf-8", errors="ignore")).digest()
+            secrets.compare_digest(dummy, secrets.token_bytes(len(dummy)))
             return False
 
     def derive_encryption_key(self, password: str, salt: bytes) -> bytes:
+        if not isinstance(salt, bytes) or len(salt) < 16:
+            raise ValueError("PBKDF2 salt must contain at least 16 bytes")
         kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,
             salt=salt,
             iterations=self.pbkdf2_iterations,
         )
-        return kdf.derive(password.encode('utf-8'))
+        return kdf.derive(password.encode("utf-8"))
 
-    def _derive_encryption_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"encryption_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
+    def _hkdf(self, master_key: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+        return HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=info).derive(master_key)
 
-    def _derive_authentication_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"authentication_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
-
-    def _derive_audit_signing_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> Tuple[bytes, bytes]:
-        private_key = ec.generate_private_key(ec.SECP256R1(), default_backend())
-        private_bytes = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
-        )
-
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"audit_signing_key",
-            backend=default_backend()
-        )
-
-        key_material = hkdf.derive(master_key)
-
-        signing_key = hashlib.sha256(key_material + private_bytes).digest()
-        verification_key = hashlib.sha256(signing_key).digest()
-
-        return signing_key, verification_key
-
-    def _derive_sharing_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"sharing_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
-
-    def _derive_totp_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=20,
-            salt=salt,
-            info=context or b"totp_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
-
-    def _derive_backup_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"backup_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
-
-    def _derive_session_key(self, master_key: bytes, salt: bytes, context: bytes = None) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=context or b"session_key",
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
-
-    def derive_key_for_purpose(self, master_key: bytes, purpose: KeyPurpose, salt: bytes,
-                               context: bytes = None) -> bytes:
-        purpose_map = {
-            KeyPurpose.VAULT_ENCRYPTION: (KeyType.ENCRYPTION, b"vault_encryption"),
-            KeyPurpose.MASTER_AUTH: (KeyType.AUTHENTICATION, b"master_auth"),
-            KeyPurpose.AUDIT_LOG_SIGNING: (KeyType.AUDIT_SIGNING, b"audit_signing"),
-            KeyPurpose.AUDIT_LOG_VERIFICATION: (KeyType.AUDIT_SIGNING, b"audit_verification"),
-            KeyPurpose.EXPORT_ENCRYPTION: (KeyType.SHARING, b"export_encryption"),
-            KeyPurpose.SECURE_SHARING: (KeyType.SHARING, b"secure_sharing"),
-            KeyPurpose.TOTP_GENERATION: (KeyType.TOTP, b"totp_generation"),
-            KeyPurpose.BACKUP_ENCRYPTION: (KeyType.BACKUP, b"backup_encryption"),
-            KeyPurpose.SESSION_KEY: (KeyType.SESSION, b"session_key")
+    def derive_key_for_purpose(self, master_key: bytes, purpose: KeyPurpose, salt: bytes, context: bytes = None) -> bytes:
+        labels = {
+            KeyPurpose.VAULT_ENCRYPTION: b"vault_encryption",
+            KeyPurpose.MASTER_AUTH: b"master_auth",
+            KeyPurpose.AUDIT_LOG_SIGNING: b"audit_log_signing",
+            KeyPurpose.AUDIT_LOG_VERIFICATION: b"audit_log_verification",
+            KeyPurpose.EXPORT_ENCRYPTION: b"export_encryption",
+            KeyPurpose.SECURE_SHARING: b"secure_sharing",
+            KeyPurpose.TOTP_GENERATION: b"totp_generation",
+            KeyPurpose.BACKUP_ENCRYPTION: b"backup_encryption",
+            KeyPurpose.SESSION_KEY: b"session_key",
         }
-
-        if purpose not in purpose_map:
-            raise ValueError(f"Unknown key purpose: {purpose}")
-
-        key_type, default_context = purpose_map[purpose]
-        final_context = context if context else default_context
-
-        derivation_func = self._key_derivations.get(key_type)
-        if not derivation_func:
-            raise ValueError(f"No derivation function for key type: {key_type}")
-
-        result = derivation_func(master_key, salt, final_context)
-
-        if key_type == KeyType.AUDIT_SIGNING:
-            return result[0]
-
-        return result
+        if purpose not in labels:
+            raise ValueError("Unknown key purpose")
+        length = 20 if purpose is KeyPurpose.TOTP_GENERATION else 32
+        return self._hkdf(master_key, salt, context or labels[purpose], length)
 
     def derive_key_with_label(self, master_key: bytes, label: str, salt: bytes) -> bytes:
-        hkdf = HKDF(
-            algorithm=hashes.SHA256(),
-            length=32,
-            salt=salt,
-            info=label.encode('utf-8'),
-            backend=default_backend()
-        )
-        return hkdf.derive(master_key)
+        return self._hkdf(master_key, salt, label.encode("utf-8"), 32)
 
     def derive_multiple_keys(self, master_key: bytes, salt: bytes, purposes: list) -> Dict[str, bytes]:
-        keys = {}
-
+        result = {}
         for purpose in purposes:
             if isinstance(purpose, KeyPurpose):
-                key = self.derive_key_for_purpose(master_key, purpose, salt)
-                keys[purpose.value] = key
-            elif isinstance(purpose, str):
-                key = self.derive_key_with_label(master_key, purpose, salt)
-                keys[purpose] = key
-
-        return keys
+                result[purpose.value] = self.derive_key_for_purpose(master_key, purpose, salt)
+            else:
+                result[str(purpose)] = self.derive_key_with_label(master_key, str(purpose), salt)
+        return result
 
     def get_key_info(self, key_type: KeyType) -> Dict:
-        info = {
-            KeyType.ENCRYPTION: {
-                'name': 'Encryption Key',
-                'length': 32,
-                'algorithm': 'AES-256-GCM',
-                'purpose': 'Vault entry encryption',
-                'derivation': 'HKDF-SHA256'
-            },
-            KeyType.AUTHENTICATION: {
-                'name': 'Authentication Key',
-                'length': 32,
-                'algorithm': 'HMAC-SHA256',
-                'purpose': 'Master password verification',
-                'derivation': 'HKDF-SHA256'
-            },
-            KeyType.AUDIT_SIGNING: {
-                'name': 'Audit Signing Key',
-                'length': 32,
-                'algorithm': 'Ed25519',
-                'purpose': 'Audit log signing and verification',
-                'derivation': 'HKDF-SHA256 + EC'
-            },
-            KeyType.SHARING: {
-                'name': 'Sharing Key',
-                'length': 32,
-                'algorithm': 'AES-256-GCM',
-                'purpose': 'Secure export and sharing',
-                'derivation': 'HKDF-SHA256'
-            },
-            KeyType.TOTP: {
-                'name': 'TOTP Key',
-                'length': 20,
-                'algorithm': 'HMAC-SHA1',
-                'purpose': 'TOTP generation',
-                'derivation': 'HKDF-SHA256'
-            },
-            KeyType.BACKUP: {
-                'name': 'Backup Key',
-                'length': 32,
-                'algorithm': 'AES-256-GCM',
-                'purpose': 'Backup encryption',
-                'derivation': 'HKDF-SHA256'
-            },
-            KeyType.SESSION: {
-                'name': 'Session Key',
-                'length': 32,
-                'algorithm': 'AES-256-GCM',
-                'purpose': 'Session encryption',
-                'derivation': 'HKDF-SHA256'
-            }
+        algorithms = {
+            KeyType.ENCRYPTION: ("AES-256-GCM", 32),
+            KeyType.AUTHENTICATION: ("Argon2id", 32),
+            KeyType.AUDIT_SIGNING: ("HMAC-SHA256", 32),
+            KeyType.SHARING: ("AES-256-GCM", 32),
+            KeyType.TOTP: ("HMAC-SHA1", 20),
+            KeyType.BACKUP: ("AES-256-GCM", 32),
+            KeyType.SESSION: ("AES-256-GCM", 32),
         }
-
-        return info.get(key_type, {})
+        if key_type not in algorithms:
+            return {}
+        algorithm, length = algorithms[key_type]
+        return {"name": key_type.value, "length": length, "algorithm": algorithm}
 
     def validate_params(self) -> tuple:
-        return self.parameter_validator.validate_combined_params(
-            self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
-        )
+        if self.parameter_validator:
+            return self.parameter_validator.validate_combined_params(
+                self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
+            )
+        return True, []
 
     def get_current_params(self) -> dict:
         return {
-            'argon2_time': self.argon2_time,
-            'argon2_memory': self.argon2_memory,
-            'argon2_parallelism': self.argon2_parallelism,
-            'pbkdf2_iterations': self.pbkdf2_iterations
+            "argon2_time": self.argon2_time,
+            "argon2_memory": self.argon2_memory,
+            "argon2_parallelism": self.argon2_parallelism,
+            "pbkdf2_iterations": self.pbkdf2_iterations,
         }
 
     def get_estimated_derivation_time(self) -> int:
-        return self.parameter_validator.estimate_derivation_time(
-            self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
-        )
+        if self.parameter_validator and hasattr(self.parameter_validator, "estimate_derivation_time"):
+            return self.parameter_validator.estimate_derivation_time(
+                self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
+            )
+        return 0
