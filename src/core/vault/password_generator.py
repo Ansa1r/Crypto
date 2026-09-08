@@ -11,10 +11,6 @@ except Exception:
     zxcvbn = None
 
 
-CYRILLIC_UPPER = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-CYRILLIC_LOWER = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
-
-
 class PasswordGenerator:
     SYMBOLS = "!@#$%^&*()_+-=[]{}|;:,.<>?"
     AMBIGUOUS = set("lI1O0")
@@ -35,15 +31,6 @@ class PasswordGenerator:
             charsets.append(string.ascii_uppercase)
         if use_lowercase:
             charsets.append(string.ascii_lowercase)
-        if use_cyrillic:
-            cyrillic_chars = ''
-            if use_uppercase:
-                cyrillic_chars += CYRILLIC_UPPER
-            if use_lowercase:
-                cyrillic_chars += CYRILLIC_LOWER
-            if not cyrillic_chars:
-                cyrillic_chars = CYRILLIC_UPPER + CYRILLIC_LOWER
-            charsets.append(cyrillic_chars)
         if use_digits:
             charsets.append(string.digits)
         if use_symbols:
@@ -78,7 +65,6 @@ class PasswordGenerator:
         use_lowercase: bool = True,
         use_digits: bool = True,
         use_symbols: bool = True,
-        use_cyrillic: bool = False,
         exclude_ambiguous: bool = True,
         min_score: int = 3,
     ) -> str:

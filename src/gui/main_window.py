@@ -12,8 +12,8 @@ from PyQt6.QtWidgets import (
     QMenuBar, QMenu, QStatusBar, QDialogButtonBox,
     QFrame, QHeaderView, QFileDialog, QSpinBox
 )
-from PyQt6.QtCore import Qt, QSize, QEvent, QTimer, QEvent, QTimer
-from PyQt6.QtGui import QAction, QFont, QKeySequence, QShortcut, QShortcut
+from PyQt6.QtCore import Qt, QSize, QEvent, QTimer
+from PyQt6.QtGui import QAction, QFont, QKeySequence, QShortcut
 
 try:
     from src.core.state_manager import StateManager
@@ -83,7 +83,6 @@ from src.gui.widgets.secure_table import SecureTable
 from src.gui.widgets.audit_log_viewer import AuditLogViewer
 from src.gui.widgets.entry_dialog import EntryDialog
 from src.gui.settings_dialog import SettingsDialog
-from src.gui.ui_preferences import install_ui_preferences
 from src.core.security.runtime import SecurityRuntime
 from src.gui.import_export_dialog import ImportExportDialog
 from src.gui.sharing_dialog import SharingDialog
@@ -1125,6 +1124,7 @@ class CryptoSafeMainWindow(QMainWindow):
                 minimize_to_tray = False
             if minimize_to_tray and self.tray_icon:
                 QTimer.singleShot(0, self.hide)
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_P and event.modifiers() == (
                 Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
@@ -1151,7 +1151,6 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
 
-    install_ui_preferences(app)
     window = CryptoSafeMainWindow()
     window.show()
 

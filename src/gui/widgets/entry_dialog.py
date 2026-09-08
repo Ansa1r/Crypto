@@ -134,10 +134,6 @@ class EntryDialog(QDialog):
         self.gen_symbols_cb.setChecked(True)
         charsets_layout.addWidget(self.gen_symbols_cb)
 
-        self.gen_cyrillic_cb = QCheckBox("Cyrillic (А-Я, а-я)")
-        self.gen_cyrillic_cb.setChecked(False)
-        charsets_layout.addWidget(self.gen_cyrillic_cb)
-
         layout.addWidget(charsets_group)
 
         self.exclude_ambiguous_cb = QCheckBox("Exclude ambiguous characters (l, I, 1, O, 0)")
@@ -193,7 +189,6 @@ class EntryDialog(QDialog):
         self.gen_lowercase_cb.toggled.connect(lambda: self.update_preview(length_spin.value()))
         self.gen_digits_cb.toggled.connect(lambda: self.update_preview(length_spin.value()))
         self.gen_symbols_cb.toggled.connect(lambda: self.update_preview(length_spin.value()))
-        self.gen_cyrillic_cb.toggled.connect(lambda: self.update_preview(length_spin.value()))
         self.exclude_ambiguous_cb.toggled.connect(lambda: self.update_preview(length_spin.value()))
 
         dialog.exec()
@@ -206,7 +201,6 @@ class EntryDialog(QDialog):
                 use_lowercase=self.gen_lowercase_cb.isChecked(),
                 use_digits=self.gen_digits_cb.isChecked(),
                 use_symbols=self.gen_symbols_cb.isChecked(),
-                use_cyrillic=self.gen_cyrillic_cb.isChecked(),
                 exclude_ambiguous=self.exclude_ambiguous_cb.isChecked(),
                 min_score=0
             )

@@ -4,7 +4,6 @@ from PyQt6.QtCore import Qt
 from src.core.key_manager import KeyManager
 from src.database.db import get_all_settings, update_settings, reset_settings_to_default
 from src.core.crypto.parameter_validator import ParameterValidator
-from src.gui.ui_preferences import get_ui_preferences, save_ui_preferences, apply_ui_preferences
 
 
 class SettingsDialog(QDialog):
@@ -13,7 +12,6 @@ class SettingsDialog(QDialog):
         self.key_manager = key_manager
         self.db_path = db_path
         self.settings = get_all_settings(db_path) if db_path else {}
-        self.settings.update(get_ui_preferences())
         self.validator = ParameterValidator()
 
         self.setWindowTitle("Settings")
@@ -377,7 +375,7 @@ class SettingsDialog(QDialog):
             'argon2_memory_cost': self.argon2_memory.value(),
             'argon2_parallelism': self.argon2_parallelism.value(),
             'pbkdf2_iterations': self.pbkdf2_iterations.value(),
-            'theme': ['light', 'dark', 'system'][self.theme.currentIndex()],
+            'theme': self.theme.currentText().lower(),
             'language': 'en' if self.language.currentIndex() == 0 else 'ru',
             'keychain_enabled': self.keychain_enabled.isChecked(),
             'fast_unlock_enabled': self.fast_unlock_enabled.isChecked(),
@@ -391,11 +389,6 @@ class SettingsDialog(QDialog):
 
         try:
             update_settings(settings_to_save, self.db_path)
-            save_ui_preferences(
-                ['light', 'dark', 'system'][self.theme.currentIndex()],
-                'en' if self.language.currentIndex() == 0 else 'ru'
-            )
-            apply_ui_preferences()
 
             if self.key_manager:
                 self.key_manager.enable_keychain(self.keychain_enabled.isChecked())
