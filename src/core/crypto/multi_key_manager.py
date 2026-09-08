@@ -2,6 +2,7 @@ from typing import Optional, Dict, List
 import secrets
 from src.core.crypto.key_derivation import KeyDerivation, KeyPurpose, KeyType
 from src.core.crypto.key_storage import KeyStorage
+from src.core.crypto.secure_memory import SecureBuffer
 
 
 class MultiKeyManager:
@@ -16,14 +17,14 @@ class MultiKeyManager:
         cache_key = f"{purpose.value}_{salt.hex() if salt else 'default'}"
 
         if cache_key in self._key_cache:
-            return self._key_cache[cache_key]
+            return self._key_cache[cache_key].read()
 
         if salt is None:
             salt = secrets.token_bytes(16)
 
         key = self.key_derivation.derive_key_for_purpose(master_key, purpose, salt, context)
 
-        self._key_cache[cache_key] = key
+        self._key_cache[cache_key] = SecureBuffer(key)
 
         return key
 
@@ -40,8 +41,9 @@ class MultiKeyManager:
 
     def clear_key_cache(self):
         for key in self._key_cache.values():
-            self._key_storage.secure_memory.wipe(key)
+            key.wipe()
         self._key_cache.clear()
+        self._key_storage.clear_cache()
 
     def get_available_key_types(self) -> List[Dict]:
         available = []

@@ -17,6 +17,7 @@ class MFAManager:
         self._mfa_enabled = False
         self._mfa_status = MFAStatus.DISABLED
         self._pending_setup = None
+        self._pending_provider = None
 
     def _load_config(self) -> Dict:
         if not self.db_path:
@@ -83,6 +84,11 @@ class MFAManager:
 
         provider = self._create_provider(mfa_type, config_data)
         setup_data = provider.get_setup_data()
+        config_data.update(setup_data)
+        config_data['mfa_type'] = mfa_type.value
+
+        if mfa_type in {MFAType.SMS, MFAType.EMAIL}:
+            provider.send_code()
 
         self._pending_setup = {
             'mfa_type': mfa_type,
@@ -90,6 +96,7 @@ class MFAManager:
             'setup_data': setup_data,
             'created_at': time.time()
         }
+        self._pending_provider = provider
 
         return setup_data
 
@@ -97,16 +104,9 @@ class MFAManager:
         if not self._pending_setup:
             return False
 
-        mfa_type = self._pending_setup['mfa_type']
-        config_data = self._pending_setup['config_data']
-
-        provider = self._create_provider(mfa_type, config_data)
-
-        if mfa_type == MFAType.SMS or mfa_type == MFAType.EMAIL:
-            provider.send_code()
-            return provider.verify_code(code)
-        else:
-            return provider.verify_code(code)
+        if self._pending_provider is None:
+            return False
+        return self._pending_provider.verify_code(code)
 
     def complete_setup(self, code: str) -> bool:
         if not self.verify_setup(code):
@@ -116,13 +116,13 @@ class MFAManager:
             return False
 
         mfa_type = self._pending_setup['mfa_type']
-        config_data = self._pending_setup['setup_data']
-
-        provider = self._create_provider(mfa_type, config_data)
+        config_data = dict(self._pending_setup['config_data'])
+        provider = self._pending_provider
+        config_data['mfa_type'] = mfa_type.value
+        config_data['counter'] = provider.config.counter
 
         if mfa_type == MFAType.BACKUP_CODE:
-            backup_codes = config_data.get('backup_codes', [])
-            config_data['backup_codes'] = backup_codes
+            config_data['backup_codes'] = list(provider.config.backup_codes or [])
 
         config_data['enabled'] = True
 
@@ -138,6 +138,7 @@ class MFAManager:
         })
 
         self._pending_setup = None
+        self._pending_provider = None
 
         return True
 
@@ -185,14 +186,23 @@ class MFAManager:
 
         provider_config = self._providers['backup_code']
         provider = self._create_provider(MFAType.BACKUP_CODE, provider_config)
-
-        return provider.verify_code(code)
+        verified = provider.verify_code(code)
+        if verified:
+            provider_config['backup_codes'] = list(provider.config.backup_codes or [])
+            self._save_config({
+                'enabled': self._mfa_enabled,
+                'active_provider': self._active_provider,
+                'providers': self._providers
+            })
+        return verified
 
     def disable_mfa(self):
         self._mfa_enabled = False
         self._mfa_status = MFAStatus.DISABLED
         self._active_provider = None
         self._providers = {}
+        self._pending_setup = None
+        self._pending_provider = None
 
         self._save_config({
             'enabled': False,
