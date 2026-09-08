@@ -119,17 +119,14 @@ class VaultImporter:
         if dry_run or mode == "dry-run":
             return {"dry_run": True, "created": len(plan["create"]), "updated": len(plan["update"]), "skipped": len(plan["skip"]), "entries": entries}
         if mode == "replace":
-            for item in existing:
-                self.entry_manager.delete_entry(item["id"], soft_delete=False)
             plan["create"] = entries
             plan["update"] = []
             plan["skip"] = []
         elif mode != "merge":
             raise ValueError("Import mode must be merge, replace or dry-run")
-        for entry in plan["create"]:
-            self.entry_manager.create_entry(entry)
-        for entry_id, entry in plan["update"]:
-            self.entry_manager.update_entry(entry_id, entry)
+        self.entry_manager.apply_import(
+            plan["create"], plan["update"], replace=mode == "replace"
+        )
         resolved_format = format_name or self.detect_format(path)
         result = {"dry_run": False, "created": len(plan["create"]), "updated": len(plan["update"]), "skipped": len(plan["skip"])}
         self._history(resolved_format, result, path)

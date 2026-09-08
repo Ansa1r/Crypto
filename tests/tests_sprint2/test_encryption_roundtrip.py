@@ -1,5 +1,5 @@
 import pytest
-from src.core.crypto.placeholder import AES256Placeholder
+from src.core.crypto.aes_gcm import AES256GCMEncryptionService
 from src.core.key_manager import KeyManager
 
 
@@ -7,8 +7,8 @@ class TestEncryptionRoundtrip:
 
     def setup_method(self):
         self.key_manager = KeyManager()
-        self.encryption_service = AES256Placeholder(self.key_manager)
-        self.test_key = b"test_key_32_bytes_for_encryption_test_"
+        self.encryption_service = AES256GCMEncryptionService(self.key_manager)
+        self.test_key = b"1" * 32
 
     def test_encrypt_decrypt_roundtrip(self):
         self.key_manager.key_storage.store_encryption_key(self.test_key, use_keychain=False)
@@ -54,8 +54,8 @@ class TestEncryptionRoundtrip:
             self.encryption_service.decrypt(b"test")
 
     def test_different_keys_produce_different_ciphertext(self):
-        key1 = b"key1_32_bytes_for_testing_purpose__"
-        key2 = b"key2_32_bytes_for_testing_purpose__"
+        key1 = b"1" * 32
+        key2 = b"2" * 32
 
         self.key_manager.key_storage.store_encryption_key(key1, use_keychain=False)
         ciphertext1 = self.encryption_service.encrypt(b"Secret message")

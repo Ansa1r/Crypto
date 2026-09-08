@@ -38,7 +38,7 @@ class MFAManager:
 
         try:
             from src.database.db import set_setting
-            set_setting('mfa_config', json.dumps(config), 'json', self.db_path)
+            set_setting('mfa_config', json.dumps(config), 'json', db_path=self.db_path, encrypted=True)
         except Exception:
             pass
 

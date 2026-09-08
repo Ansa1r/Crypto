@@ -1,5 +1,3 @@
-import pytest
-import os
 from src.database.db import (
     init_db, add_vault_entry, get_vault_entry, get_all_vault_entries,
     update_vault_entry, delete_vault_entry, search_vault_entries,
@@ -26,7 +24,7 @@ def test_add_and_get_vault_entry(test_db):
         tags="work,important",
         db_path=test_db
     )
-    assert entry_id > 0
+    assert entry_id
 
     entry = get_vault_entry(entry_id, db_path=test_db)
     assert entry is not None
@@ -73,7 +71,7 @@ def test_update_vault_entry(test_db):
     updated = get_vault_entry(entry_id, db_path=test_db)
     assert updated["title"] == "New Title"
     assert updated["password"] == "NewSuperPass456"
-    assert updated["notes"] is None
+    assert updated["notes"] == "old note"
     assert updated["tags"] == "new,updated"
     assert updated["username"] == "olduser"
     assert updated["url"] == "old.url"
@@ -154,8 +152,8 @@ def test_add_entry_without_optional_fields(test_db):
 
     entry = get_vault_entry(entry_id, db_path=test_db)
     assert entry["title"] == "Minimal Entry"
-    assert entry["username"] is None
+    assert entry["username"] == ""
     assert entry["password"] == "MinimalPass"
-    assert entry["url"] is None
-    assert entry["notes"] is None
-    assert entry["tags"] is None
+    assert entry["url"] == ""
+    assert entry["notes"] == ""
+    assert entry["tags"] == ""

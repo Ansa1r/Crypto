@@ -24,7 +24,7 @@ class StateManager:
     @classmethod
     def unregister_lock_callback(cls, callback: Callable[[], None]) -> None:
         with cls._callbacks_lock:
-            cls._callbacks = [item for item in cls._callbacks if item is not callback]
+            cls._callbacks = [item for item in cls._callbacks if item != callback]
 
     @property
     def is_locked(self) -> bool:

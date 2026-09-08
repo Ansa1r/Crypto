@@ -112,8 +112,8 @@ class TestArgon2ParameterValidation:
         assert "cannot exceed" in errors[0]
 
     def test_parallelism_exceeds_memory_cost(self):
-        memory_cost = 16384
-        parallelism = 32
+        memory_cost = 8192
+        parallelism = 16
 
         is_valid, errors = self.validator.validate_argon2_params(3, memory_cost, parallelism)
 
@@ -135,8 +135,8 @@ class TestArgon2ParameterValidation:
 class TestKeyDerivationConsistency:
 
     def setup_method(self):
-        self.key_derivation = KeyDerivation()
-        self.test_password = "TestPassword123!"
+        self.key_derivation = KeyDerivation({"pbkdf2_iterations": 100000})
+        self.test_password = "Cr7pto-Lab!2026"
         self.test_salt = secrets.token_bytes(16)
 
     def test_derive_key_100_times_identical(self):
@@ -152,14 +152,14 @@ class TestKeyDerivationConsistency:
     def test_derive_key_consistent_with_different_instances(self):
         key1 = self.key_derivation.derive_encryption_key(self.test_password, self.test_salt)
 
-        another_derivation = KeyDerivation()
+        another_derivation = KeyDerivation({"pbkdf2_iterations": 100000})
         key2 = another_derivation.derive_encryption_key(self.test_password, self.test_salt)
 
         assert key1 == key2
 
     def test_derive_key_with_different_passwords(self):
         key1 = self.key_derivation.derive_encryption_key(self.test_password, self.test_salt)
-        key2 = self.key_derivation.derive_encryption_key("DifferentPassword123!", self.test_salt)
+        key2 = self.key_derivation.derive_encryption_key("Different-Cr7pto!2026", self.test_salt)
 
         assert key1 != key2
 

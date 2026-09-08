@@ -54,7 +54,7 @@ class ClipboardService:
             self._observers.append(callback)
 
     def remove_observer(self, callback) -> None:
-        self._observers = [item for item in self._observers if item is not callback]
+        self._observers = [item for item in self._observers if item != callback]
 
     def _publish(self, event_type: str, payload: dict) -> None:
         if self.event_bus:

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import secrets
 from enum import Enum
 from typing import Dict, Tuple
@@ -11,16 +10,8 @@ from argon2.low_level import hash_secret_raw
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-
-try:
-    from src.core.crypto.password_validator import PasswordValidator
-except Exception:
-    PasswordValidator = None
-
-try:
-    from src.core.crypto.parameter_validator import ParameterValidator
-except Exception:
-    ParameterValidator = None
+from src.core.crypto.parameter_validator import ParameterValidator
+from src.core.crypto.password_validator import PasswordValidator
 
 
 class KeyType(Enum):
@@ -45,50 +36,10 @@ class KeyPurpose(Enum):
     SESSION_KEY = "session_key"
 
 
-class _FallbackPasswordValidator:
-    COMMON = {
-        "password", "password123", "qwerty", "qwerty123", "admin", "letmein",
-        "welcome", "123456789", "1234567890", "iloveyou"
-    }
-
-    def __init__(self):
-        self.min_length = 12
-        self.require_uppercase = True
-        self.require_lowercase = True
-        self.require_digits = True
-        self.require_symbols = True
-
-    def validate(self, password: str):
-        errors = []
-        if len(password) < self.min_length:
-            errors.append(f"Password must contain at least {self.min_length} characters")
-        if self.require_uppercase and not any(char.isupper() for char in password):
-            errors.append("Password must contain an uppercase letter")
-        if self.require_lowercase and not any(char.islower() for char in password):
-            errors.append("Password must contain a lowercase letter")
-        if self.require_digits and not any(char.isdigit() for char in password):
-            errors.append("Password must contain a digit")
-        if self.require_symbols and not any(not char.isalnum() for char in password):
-            errors.append("Password must contain a special character")
-        if password.lower() in self.COMMON:
-            errors.append("Password is too common")
-        return not errors, errors
-
-    def get_strength_score(self, password: str) -> int:
-        score = 0
-        score += len(password) >= 12
-        score += len(password) >= 16
-        score += any(char.isupper() for char in password) and any(char.islower() for char in password)
-        score += any(char.isdigit() for char in password) and any(not char.isalnum() for char in password)
-        return min(int(score), 4)
-
-    @staticmethod
-    def get_strength_label(score: int) -> str:
-        labels = ["Very Weak", "Weak", "Fair", "Strong", "Very Strong"]
-        return labels[max(0, min(4, int(score)))]
-
-
 class KeyDerivation:
+    _DUMMY_SALT = b"CryptoSafeDummy1"
+    _DUMMY_DIGEST = b"\x00" * 32
+
     def __init__(self, config=None):
         config = config or {}
         self.argon2_time = int(config.get("argon2_time", config.get("argon2_time_cost", 3)))
@@ -97,8 +48,8 @@ class KeyDerivation:
         self.pbkdf2_iterations = int(config.get("pbkdf2_iterations", 600000))
         if self.pbkdf2_iterations < 100000:
             self.pbkdf2_iterations = 100000
-        self.password_validator = PasswordValidator() if PasswordValidator else _FallbackPasswordValidator()
-        self.parameter_validator = ParameterValidator() if ParameterValidator else None
+        self.password_validator = PasswordValidator()
+        self.parameter_validator = ParameterValidator()
         self._rebuild_hasher()
 
     def _rebuild_hasher(self) -> None:
@@ -116,12 +67,11 @@ class KeyDerivation:
         self.argon2_memory = int(config.get("argon2_memory", config.get("argon2_memory_cost", self.argon2_memory)))
         self.argon2_parallelism = int(config.get("argon2_parallelism", self.argon2_parallelism))
         self.pbkdf2_iterations = max(100000, int(config.get("pbkdf2_iterations", self.pbkdf2_iterations)))
-        if self.parameter_validator:
-            valid, errors = self.parameter_validator.validate_combined_params(
-                self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
-            )
-            if not valid:
-                raise ValueError(f"Invalid parameters: {', '.join(errors)}")
+        valid, errors = self.parameter_validator.validate_combined_params(
+            self.argon2_time, self.argon2_memory, self.argon2_parallelism, self.pbkdf2_iterations
+        )
+        if not valid:
+            raise ValueError(f"Invalid parameters: {', '.join(errors)}")
         self._rebuild_hasher()
 
     def update_password_policy(self, min_length=12, require_uppercase=True, require_lowercase=True, require_digits=True,
@@ -146,30 +96,58 @@ class KeyDerivation:
             raise ValueError(f"Password does not meet requirements: {', '.join(errors)}")
         return self.auth_hasher.hash(password), secrets.token_bytes(16)
 
+    @staticmethod
+    def _decode_argon2_value(value: str) -> bytes:
+        return base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
+
+    def _run_dummy_verification(self, password: str) -> None:
+        actual = hash_secret_raw(
+            secret=password.encode("utf-8"),
+            salt=self._DUMMY_SALT,
+            time_cost=self.argon2_time,
+            memory_cost=self.argon2_memory,
+            parallelism=self.argon2_parallelism,
+            hash_len=len(self._DUMMY_DIGEST),
+            type=Type.ID,
+            version=19,
+        )
+        secrets.compare_digest(actual, self._DUMMY_DIGEST)
+
     def verify_password(self, password: str, stored_hash: str) -> bool:
+        password = password if isinstance(password, str) else str(password or "")
         try:
             parts = stored_hash.split("$")
-            if len(parts) < 6 or parts[1] != "argon2id":
-                secrets.compare_digest(hashlib.sha256(password.encode()).digest(), secrets.token_bytes(32))
-                return False
+            if len(parts) != 6 or parts[0] or parts[1] != "argon2id":
+                raise ValueError("Invalid Argon2id hash format")
             version = int(parts[2].split("=", 1)[1])
             params = dict(item.split("=", 1) for item in parts[3].split(","))
-            salt = base64.b64decode(parts[4] + "=" * (-len(parts[4]) % 4))
-            expected = base64.b64decode(parts[5] + "=" * (-len(parts[5]) % 4))
+            if version not in {16, 19} or set(params) != {"m", "t", "p"}:
+                raise ValueError("Unsupported Argon2id parameters")
+            time_cost = int(params["t"])
+            memory_cost = int(params["m"])
+            parallelism = int(params["p"])
+            valid, _ = self.parameter_validator.validate_argon2_params(
+                time_cost, memory_cost, parallelism
+            )
+            if not valid:
+                raise ValueError("Unsafe Argon2id parameters")
+            salt = self._decode_argon2_value(parts[4])
+            expected = self._decode_argon2_value(parts[5])
+            if not 8 <= len(salt) <= 64 or not 16 <= len(expected) <= 64:
+                raise ValueError("Invalid Argon2id hash lengths")
             actual = hash_secret_raw(
                 secret=password.encode("utf-8"),
                 salt=salt,
-                time_cost=int(params["t"]),
-                memory_cost=int(params["m"]),
-                parallelism=int(params["p"]),
+                time_cost=time_cost,
+                memory_cost=memory_cost,
+                parallelism=parallelism,
                 hash_len=len(expected),
                 type=Type.ID,
                 version=version,
             )
             return secrets.compare_digest(actual, expected)
         except Exception:
-            dummy = hashlib.sha256(password.encode("utf-8", errors="ignore")).digest()
-            secrets.compare_digest(dummy, secrets.token_bytes(len(dummy)))
+            self._run_dummy_verification(password)
             return False
 
     def derive_encryption_key(self, password: str, salt: bytes) -> bytes:

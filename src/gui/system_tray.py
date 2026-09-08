@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import QLineEdit, QMenu, QSystemTrayIcon, QWidgetAction
 
 
 class CryptoSafeSystemTray(QSystemTrayIcon):
+    clipboardStatusChanged = pyqtSignal(object)
+
     def __init__(self, window, runtime, parent=None):
         super().__init__(self._state_icon(False), parent or window)
         self.window = window
@@ -54,7 +56,9 @@ class CryptoSafeSystemTray(QSystemTrayIcon):
         menu.addAction(exit_action)
         self.setContextMenu(menu)
         self.activated.connect(self._activated)
-        runtime.clipboard.add_observer(self._clipboard_status)
+        self.clipboardStatusChanged.connect(self._clipboard_status)
+        self._clipboard_observer = self.clipboardStatusChanged.emit
+        runtime.clipboard.add_observer(self._clipboard_observer)
 
     @staticmethod
     def _state_icon(locked: bool, busy: bool = False) -> QIcon:
@@ -91,6 +95,11 @@ class CryptoSafeSystemTray(QSystemTrayIcon):
             self.clipboard_action.setText(f"Clipboard: {label} ({seconds}s)")
         else:
             self.clipboard_action.setText("Clipboard: empty")
+
+    def shutdown(self):
+        self._busy_timer.stop()
+        self.runtime.clipboard.remove_observer(self._clipboard_observer)
+        self.hide()
 
     def show_window(self):
         self.window.showNormal()

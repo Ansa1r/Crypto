@@ -159,6 +159,65 @@ class EntryManager:
         self.event_bus.publish("EntryDeleted", {"entry_id": entry_id, "soft_delete": soft_delete})
         return True
 
+    def apply_import(self, create_entries: list[dict], update_entries: list[tuple[str, dict]], replace: bool = False) -> dict:
+        created_ids = []
+        updated_ids = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if replace:
+                    conn.execute("DELETE FROM vault_entries")
+                for data in create_entries:
+                    payload = self._prepare(data)
+                    entry_id = str(uuid.uuid4())
+                    now = datetime.now().isoformat()
+                    payload.update({
+                        "id": entry_id,
+                        "created_at": now,
+                        "updated_at": now,
+                        "version": 1,
+                    })
+                    encrypted = self.encryption.encrypt_entry(payload)
+                    tags_index = self._tag_index(payload.get("tags"))
+                    conn.execute(
+                        "INSERT INTO vault_entries(id, encrypted_data, created_at, updated_at, tags, tags_index) VALUES (?, ?, ?, ?, ?, ?)",
+                        (entry_id, encrypted, now, now, tags_index, tags_index),
+                    )
+                    created_ids.append(entry_id)
+                for entry_id, data in update_entries:
+                    row = conn.execute(
+                        "SELECT encrypted_data FROM vault_entries WHERE id = ?", (entry_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError("Entry is unavailable")
+                    existing = self.encryption.decrypt_entry(row["encrypted_data"])
+                    payload = self._prepare(data, existing)
+                    now = datetime.now().isoformat()
+                    payload.update({
+                        "id": existing.get("id", entry_id),
+                        "created_at": existing.get("created_at", now),
+                        "updated_at": now,
+                        "version": int(existing.get("version", 1)) + 1,
+                    })
+                    encrypted = self.encryption.encrypt_entry(payload)
+                    tags_index = self._tag_index(payload.get("tags"))
+                    cursor = conn.execute(
+                        "UPDATE vault_entries SET encrypted_data = ?, updated_at = ?, tags = ?, tags_index = ? WHERE id = ?",
+                        (encrypted, now, tags_index, tags_index, entry_id),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ValueError("Entry is unavailable")
+                    updated_ids.append(entry_id)
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                raise RuntimeError("Import could not be applied") from exc
+        for entry_id in created_ids:
+            self.event_bus.publish("EntryCreated", {"entry_id": entry_id, "source": "import"})
+        for entry_id in updated_ids:
+            self.event_bus.publish("EntryUpdated", {"entry_id": entry_id, "source": "import"})
+        return {"created_ids": created_ids, "updated_ids": updated_ids}
+
     def search_entries(self, query: str, **filters) -> list[dict]:
         entries = self.get_all_entries()
         return self.search_service.search(entries, query, **filters)

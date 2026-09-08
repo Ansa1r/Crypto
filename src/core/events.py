@@ -27,7 +27,7 @@ class EventBus:
 
     def unsubscribe(self, event_type: str, handler: EventHandler) -> None:
         with self._lock:
-            self._handlers[event_type] = [item for item in self._handlers.get(event_type, []) if item[0] is not handler]
+            self._handlers[event_type] = [item for item in self._handlers.get(event_type, []) if item[0] != handler]
 
     def publish(self, event_type: str, data: dict[str, Any] | None = None) -> None:
         payload = dict(data or {})

@@ -8,7 +8,7 @@ class TestArgon2Performance:
 
     def setup_method(self):
         gc.collect()
-        self.test_password = "TestPassword123!"
+        self.test_password = "Cr7pto-Lab!2026"
 
     def test_derivation_time_with_default_params(self):
         key_derivation = KeyDerivation()
@@ -99,7 +99,7 @@ class TestArgon2Performance:
 class TestArgon2ParameterCombinations:
 
     def setup_method(self):
-        self.test_password = "TestPassword123!"
+        self.test_password = "Cr7pto-Lab!2026"
 
     def test_low_time_high_memory(self):
         config = {

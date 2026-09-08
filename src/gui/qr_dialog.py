@@ -5,7 +5,6 @@ from pathlib import Path
 from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
-    QApplication,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -20,10 +19,11 @@ from src.core.import_export.key_exchange import KeyExchangeService
 
 
 class QRCodeDialog(QDialog):
-    def __init__(self, parent=None, payload: str = "", refresh_factory=None):
+    def __init__(self, parent=None, payload: str = "", refresh_factory=None, clipboard_service=None):
         super().__init__(parent)
         self.payload = payload
         self.refresh_factory = refresh_factory
+        self.clipboard_service = clipboard_service
         self.chunks = KeyExchangeService.chunk_payload(payload) if payload else []
         self.index = 0
         self.setWindowTitle("CryptoSafe QR Code")
@@ -88,8 +88,14 @@ class QRCodeDialog(QDialog):
             self.render()
 
     def copy_payload(self):
-        QApplication.clipboard().setText(self.payload)
-        QMessageBox.information(self, "QR", "Encrypted QR payload copied.")
+        if not self.clipboard_service:
+            QMessageBox.warning(self, "QR", "Secure clipboard is unavailable.")
+            return
+        try:
+            self.clipboard_service.copy_text(self.payload, "sharing-payload")
+            QMessageBox.information(self, "QR", "Encrypted QR payload copied securely.")
+        except Exception as exc:
+            QMessageBox.warning(self, "QR", f"Could not copy payload securely:\n{str(exc)}")
 
     def save_png(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save QR Code", str(Path.home() / f"cryptosafe_qr_{self.index + 1}.png"), "PNG (*.png)")

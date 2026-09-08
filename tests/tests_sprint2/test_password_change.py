@@ -1,12 +1,10 @@
-import pytest
 import tempfile
 import shutil
 from pathlib import Path
 from src.core.key_manager import KeyManager
 from src.database.db import init_db, set_master_password, add_vault_entry, get_all_vault_entries, \
-    verify_master_password, get_pbkdf2_salt, has_master_password
-from src.core.crypto.key_derivation import KeyDerivation
-from src.core.crypto.placeholder import AES256Placeholder
+    verify_master_password, get_pbkdf2_salt, has_master_password, close_pool
+from src.core.session import session_keys
 
 
 class TestPasswordChangeIntegration:
@@ -14,15 +12,13 @@ class TestPasswordChangeIntegration:
     def setup_method(self):
         self.temp_dir = tempfile.mkdtemp()
         self.db_path = Path(self.temp_dir) / "test_vault.db"
-        self.old_password = "OldMasterPassword123!"
-        self.new_password = "NewMasterPassword456!"
+        self.old_password = "Old-Vault-Key!123"
+        self.new_password = "New-Vault-Key!456"
 
         init_db(self.db_path)
         set_master_password(self.old_password, self.db_path)
 
-        self.key_manager = KeyManager()
-        self.encryption_service = AES256Placeholder(self.key_manager)
-        self.key_manager.set_encryption_service(self.encryption_service)
+        self.key_manager = KeyManager().bind_database(self.db_path)
 
         stored_auth_hash = None
         from src.database.db import get_connection
@@ -37,6 +33,9 @@ class TestPasswordChangeIntegration:
         self.stored_auth_hash = stored_auth_hash
 
     def teardown_method(self):
+        self.key_manager.logout()
+        session_keys.clear(self.db_path)
+        close_pool(self.db_path)
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_create_vault_with_10_entries(self):
@@ -63,7 +62,7 @@ class TestPasswordChangeIntegration:
         assert is_valid is True
 
     def test_login_with_wrong_password(self):
-        is_valid = verify_master_password("WrongPassword123!", self.db_path)
+        is_valid = verify_master_password("Wrong-Cr7pto!2026", self.db_path)
 
         assert is_valid is False
 
@@ -157,11 +156,11 @@ class TestPasswordChangeIntegration:
 
     def test_multiple_password_changes(self):
         passwords = [
-            "Password1!",
-            "Password2!",
-            "Password3!",
-            "Password4!",
-            "Password5!"
+            "Vault-Key!Step01",
+            "Vault-Key!Step02",
+            "Vault-Key!Step03",
+            "Vault-Key!Step04",
+            "Vault-Key!Step05"
         ]
 
         current_password = self.old_password
@@ -198,7 +197,7 @@ class TestPasswordChangeIntegration:
 
     def test_change_password_with_invalid_current(self):
         success, message = self.key_manager.change_password(
-            "WrongPassword123!",
+            "Wrong-Cr7pto!2026",
             self.new_password,
             self.stored_auth_hash,
             self.db_path,
@@ -284,7 +283,11 @@ class TestPasswordChangeIntegration:
 
         assert len(entries_after) == 10
 
-        for i, entry in enumerate(entries_after):
-            assert entry['title'] == test_entries[i]['title']
-            assert entry['username'] == test_entries[i]['username']
-            assert entry['url'] == test_entries[i]['url']
+        expected = {entry['title']: entry for entry in test_entries}
+        for entry in entries_after:
+            original = expected[entry['title']]
+            assert entry['username'] == original['username']
+            assert entry['password'] == original['password']
+            assert entry['url'] == original['url']
+            assert entry['notes'] == original['notes']
+            assert entry['tags'] == original['tags']

@@ -24,7 +24,7 @@ class SecurityRuntime:
             event_bus=event_bus,
             state_manager=state_manager,
             settings_getter=self._get_setting,
-            timeout_seconds=int(self._get_setting("clipboard_timeout") or 30),
+            timeout_seconds=self._get_int_setting("clipboard_timeout", 30),
         )
         self.activity_monitor = ActivityMonitor(
             timeout_seconds=int(self._get_setting("auto_lock_timeout") or 300),
@@ -44,18 +44,25 @@ class SecurityRuntime:
         self._running = False
         self._verify_timer = None
         self.on_lock = None
+        self._state_lock_callback_ref = self._state_lock_callback
+        self._inactivity_lock_enabled = self._get_setting("inactivity_lock") is not False
 
     def _get_setting(self, key):
         from src.database.db import get_setting
         return get_setting(key, self.db_path)
 
+    def _get_int_setting(self, key, default):
+        value = self._get_setting(key)
+        return int(default if value is None else value)
+
     def start(self):
         if self._running:
             return
         self.clipboard.start()
-        self.activity_monitor.start()
+        if self._inactivity_lock_enabled:
+            self.activity_monitor.start()
         if not self._lock_callback_registered:
-            self.state_manager.register_lock_callback(self._state_lock_callback)
+            self.state_manager.register_lock_callback(self._state_lock_callback_ref)
             self._lock_callback_registered = True
         self._running = True
         self._verify_and_schedule()
@@ -72,7 +79,7 @@ class SecurityRuntime:
             self.clipboard.stop()
             self.memory_guard.wipe_all()
             if self._lock_callback_registered:
-                self.state_manager.unregister_lock_callback(self._state_lock_callback)
+                self.state_manager.unregister_lock_callback(self._state_lock_callback_ref)
                 self._lock_callback_registered = False
             self._running = False
 
@@ -114,10 +121,17 @@ class SecurityRuntime:
         self._verify_timer.start()
 
     def reload_settings(self):
-        timeout = int(self._get_setting("auto_lock_timeout") or 300)
+        timeout = self._get_int_setting("auto_lock_timeout", 300)
         sensitivity = str(self._get_setting("activity_sensitivity") or "medium")
         self.activity_monitor.configure(timeout_seconds=timeout, sensitivity=sensitivity)
-        self.clipboard.set_timeout(int(self._get_setting("clipboard_timeout") or 30))
+        self.clipboard.set_timeout(self._get_int_setting("clipboard_timeout", 30))
+        self._inactivity_lock_enabled = self._get_setting("inactivity_lock") is not False
+        if self._running:
+            if self._inactivity_lock_enabled:
+                self.activity_monitor.start()
+                self.activity_monitor.resume()
+            else:
+                self.activity_monitor.stop()
 
     def record_activity(self, source="user"):
         self.activity_monitor.record_activity(source)
@@ -128,6 +142,8 @@ class SecurityRuntime:
         self.key_manager.clear_keys()
 
     def _on_auto_lock(self):
+        if not self._inactivity_lock_enabled:
+            return
         try:
             self.audit_logger.log("AutoLockTriggered", source="activity_monitor", details={"reason": "inactivity"})
         except Exception:
@@ -148,7 +164,8 @@ class SecurityRuntime:
 
     def unlock_completed(self):
         self.panic_mode.recover()
-        self.activity_monitor.resume()
+        if self._inactivity_lock_enabled:
+            self.activity_monitor.resume()
         self.record_activity("unlock")
 
     def verify_audit(self, limit=None):

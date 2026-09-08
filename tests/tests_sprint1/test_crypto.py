@@ -1,30 +1,44 @@
 import pytest
-from src.core.crypto.placeholder import AES256Placeholder
+from src.core.crypto.aes_gcm import AES256GCMEncryptionService
+from src.core.vault.password_generator import PasswordGenerator
 
-def test_placeholder_roundtrip():
-    service = AES256Placeholder()
-    key = b'test_key_16_bytes'
+
+class StaticKeyManager:
+    def __init__(self, key):
+        self.key = key
+
+    def get_encryption_key(self):
+        return self.key
+
+def test_aes_gcm_roundtrip():
+    service = AES256GCMEncryptionService(StaticKeyManager(b"1" * 32))
     plaintext = b"Hello, CryptoSafe!"
 
-    ciphertext = service.encrypt(plaintext, key)
-    decrypted = service.decrypt(ciphertext, key)
+    ciphertext = service.encrypt(plaintext)
+    decrypted = service.decrypt(ciphertext)
 
     assert decrypted == plaintext
     assert decrypted != ciphertext
 
-def test_placeholder_different_keys():
-    service = AES256Placeholder()
-    key1 = b'key_one___________'
-    key2 = b'key_two___________'
+def test_aes_gcm_different_keys():
+    service1 = AES256GCMEncryptionService(StaticKeyManager(b"1" * 32))
+    service2 = AES256GCMEncryptionService(StaticKeyManager(b"2" * 32))
 
     data = b'Secret message'
-    enc1 = service.encrypt(data, key1)
-    enc2 = service.encrypt(data, key2)
+    enc1 = service1.encrypt(data)
+    enc2 = service2.encrypt(data)
 
     assert enc1 != enc2
 
-    dec1 = service.decrypt(enc1, key1)
+    dec1 = service1.decrypt(enc1)
     assert dec1 == data
 
-    dec_wrong = service.decrypt(enc1, key2)
-    assert dec_wrong != data
+    with pytest.raises(ValueError):
+        service2.decrypt(enc1)
+
+
+def test_password_generator_uses_ascii_only():
+    generator = PasswordGenerator()
+    passwords = [generator.generate(min_score=0) for _ in range(20)]
+    assert all(password.isascii() for password in passwords)
+    assert generator.get_configuration_options()["character_set"] == "ascii"

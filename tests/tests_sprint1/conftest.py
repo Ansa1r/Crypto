@@ -1,9 +1,9 @@
 import pytest
 from pathlib import Path
-import sqlite3
 import tempfile
 import shutil
-from src.database.db import init_db, get_connection
+from src.database.db import close_pool, init_db, set_master_password
+from src.core.session import session_keys
 from src.core.crypto.key_derivation import KeyDerivation
 from src.core.crypto.parameter_validator import ParameterValidator
 from src.core.crypto.password_validator import PasswordValidator
@@ -14,36 +14,16 @@ def test_db():
     temp_dir = tempfile.mkdtemp()
     test_path = Path(temp_dir) / "test_cryptosafe.db"
 
-    original_db_path = None
     try:
-        from src.database import db
-        original_db_path = db.DB_PATH
-        db.DB_PATH = test_path
-
-        if test_path.exists():
-            test_path.unlink()
-
-        init_db()
-
+        init_db(test_path)
+        set_master_password("Cr7pto-Vault!2026", test_path)
         yield test_path
     finally:
+        session_keys.clear(test_path)
+        close_pool(test_path)
         if test_path.exists():
             test_path.unlink()
-        if original_db_path:
-            from src.database import db
-            db.DB_PATH = original_db_path
         shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-@pytest.fixture
-def placeholder_key():
-    return b'placeholder_key_16_bytes'
-
-
-@pytest.fixture
-def crypto_service():
-    from src.core.crypto.placeholder import AES256Placeholder
-    return AES256Placeholder()
 
 
 @pytest.fixture
@@ -63,7 +43,7 @@ def password_validator():
 
 @pytest.fixture
 def test_password():
-    return "TestPassword123!"
+    return "Cr7pto-Lab!2026"
 
 
 @pytest.fixture
@@ -73,7 +53,7 @@ def weak_password():
 
 @pytest.fixture
 def strong_password():
-    return "Str0ngP@ssw0rd123!WithLength"
+    return "Cr7pto-Vault!2026-With-Length"
 
 
 @pytest.fixture

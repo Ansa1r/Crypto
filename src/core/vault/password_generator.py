@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import secrets
-import string
 from typing import Any
 
 try:
@@ -12,6 +11,9 @@ except Exception:
 
 
 class PasswordGenerator:
+    UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    LOWERCASE = "abcdefghijklmnopqrstuvwxyz"
+    DIGITS = "0123456789"
     SYMBOLS = "!@#$%^&*()_+-=[]{}|;:,.<>?"
     AMBIGUOUS = set("lI1O0")
 
@@ -28,15 +30,15 @@ class PasswordGenerator:
     def _build_charsets(self, use_uppercase, use_lowercase, use_digits, use_symbols, exclude_ambiguous):
         charsets = []
         if use_uppercase:
-            charsets.append(string.ascii_uppercase)
+            charsets.append(self.UPPERCASE)
         if use_lowercase:
-            charsets.append(string.ascii_lowercase)
+            charsets.append(self.LOWERCASE)
         if use_digits:
-            charsets.append(string.digits)
+            charsets.append(self.DIGITS)
         if use_symbols:
             charsets.append(self.SYMBOLS)
         if not charsets:
-            charsets = [string.ascii_letters + string.digits]
+            charsets = [self.UPPERCASE + self.LOWERCASE + self.DIGITS]
         if exclude_ambiguous:
             charsets = ["".join(ch for ch in charset if ch not in self.AMBIGUOUS) for charset in charsets]
         if any(not charset for charset in charsets):
@@ -155,6 +157,7 @@ class PasswordGenerator:
             "supports_digits": True,
             "supports_symbols": True,
             "supports_exclude_ambiguous": True,
+            "character_set": "ascii",
             "min_score_required": 3,
             "max_score": 4,
         }

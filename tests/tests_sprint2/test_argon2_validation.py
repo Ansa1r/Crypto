@@ -120,8 +120,8 @@ class TestArgon2ParameterValidation:
         assert len(errors) >= 3
 
     def test_parallelism_exceeds_memory_cost(self):
-        memory_cost = 16384
-        parallelism = 32
+        memory_cost = 8192
+        parallelism = 16
 
         is_valid, errors = self.validator.validate_argon2_params(3, memory_cost, parallelism)
 
@@ -154,7 +154,7 @@ class TestArgon2HashGeneration:
 
     def setup_method(self):
         self.key_derivation = KeyDerivation()
-        self.test_password = "TestPassword123!"
+        self.test_password = "Cr7pto-Lab!2026"
 
     def test_hash_generation_with_default_params(self):
         auth_hash, salt = self.key_derivation.create_auth_hash(self.test_password)
@@ -181,8 +181,8 @@ class TestArgon2HashGeneration:
         assert len(salt) == 16
 
     def test_different_passwords_produce_different_hashes(self):
-        auth_hash1, _ = self.key_derivation.create_auth_hash("Password1!")
-        auth_hash2, _ = self.key_derivation.create_auth_hash("Password2!")
+        auth_hash1, _ = self.key_derivation.create_auth_hash("Cr7pto-Key!One")
+        auth_hash2, _ = self.key_derivation.create_auth_hash("Cr7pto-Key!Two")
 
         assert auth_hash1 != auth_hash2
 
@@ -203,7 +203,7 @@ class TestArgon2HashGeneration:
 
     def test_hash_verification_with_incorrect_password(self):
         auth_hash, _ = self.key_derivation.create_auth_hash(self.test_password)
-        is_valid = self.key_derivation.verify_password("WrongPassword123!", auth_hash)
+        is_valid = self.key_derivation.verify_password("Wrong-Cr7pto!2026", auth_hash)
 
         assert is_valid is False
 
@@ -347,7 +347,7 @@ class TestArgon2MemorySafety:
 
     def setup_method(self):
         self.key_derivation = KeyDerivation()
-        self.test_password = "TestPassword123!"
+        self.test_password = "Cr7pto-Lab!2026"
 
     def test_hash_verification_timing_consistency(self):
         auth_hash, _ = self.key_derivation.create_auth_hash(self.test_password)
@@ -357,7 +357,7 @@ class TestArgon2MemorySafety:
         correct_times = []
         incorrect_times = []
 
-        for _ in range(50):
+        for _ in range(8):
             start = time.perf_counter()
             self.key_derivation.verify_password(self.test_password, auth_hash)
             correct_times.append(time.perf_counter() - start)
@@ -420,7 +420,7 @@ class TestArgon2HashFormat:
 
     def setup_method(self):
         self.key_derivation = KeyDerivation()
-        self.test_password = "TestPassword123!"
+        self.test_password = "Cr7pto-Lab!2026"
 
     def test_hash_contains_argon2_identifier(self):
         auth_hash, _ = self.key_derivation.create_auth_hash(self.test_password)

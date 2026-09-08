@@ -96,7 +96,9 @@ class SharingDialog(QDialog):
             if self.delivery.currentText() == "QR":
                 exchange = KeyExchangeService(self.db_path)
                 payload = exchange.make_qr_payload("encrypted_entry", json.dumps(package, ensure_ascii=False, separators=(",", ":")), 300)
-                QRCodeDialog(self, payload).exec()
+                runtime = getattr(self.parent(), "security_runtime", None)
+                clipboard_service = getattr(runtime, "clipboard", None)
+                QRCodeDialog(self, payload, clipboard_service=clipboard_service).exec()
             else:
                 path, _ = QFileDialog.getSaveFileName(self, "Save Share Package", str(Path.home() / "cryptosafe_share.json"), "JSON (*.json)")
                 if not path:

@@ -59,3 +59,21 @@ def test_timeout_validation():
     service.set_timeout(300)
     service.set_timeout(None)
     assert service._configured_timeout() == 0
+
+
+def test_bound_observer_can_be_removed():
+    service = ClipboardService(adapter=FakeAdapter(), state_manager=unlocked_state())
+
+    class Observer:
+        def __init__(self):
+            self.calls = 0
+
+        def update(self, status):
+            self.calls += 1
+
+    observer = Observer()
+    service.add_observer(observer.update)
+    service.remove_observer(observer.update)
+    service.copy_password("secret")
+    assert observer.calls == 0
+    service.clear()

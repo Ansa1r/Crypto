@@ -216,13 +216,6 @@ class SettingsDialog(QDialog):
         self.theme.setCurrentIndex(theme_index)
         layout.addRow("Theme:", self.theme)
 
-        self.language = QComboBox()
-        self.language.addItems(["English", "Russian"])
-        current_lang = self.settings.get('language', 'en')
-        lang_index = 0 if current_lang == 'en' else 1
-        self.language.setCurrentIndex(lang_index)
-        layout.addRow("Language:", self.language)
-
     def _setup_keychain_tab(self):
         layout = QVBoxLayout(self.keychain_tab)
 
@@ -376,7 +369,6 @@ class SettingsDialog(QDialog):
             'argon2_parallelism': self.argon2_parallelism.value(),
             'pbkdf2_iterations': self.pbkdf2_iterations.value(),
             'theme': self.theme.currentText().lower(),
-            'language': 'en' if self.language.currentIndex() == 0 else 'ru',
             'keychain_enabled': self.keychain_enabled.isChecked(),
             'fast_unlock_enabled': self.fast_unlock_enabled.isChecked(),
             'cache_ttl': self.cache_ttl.value(),

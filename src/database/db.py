@@ -34,7 +34,6 @@ DEFAULT_SETTINGS = [
     ("argon2_parallelism", 4, "integer", "Argon2id parallelism"),
     ("pbkdf2_iterations", 600000, "integer", "PBKDF2 iterations"),
     ("theme", "system", "string", "Application theme"),
-    ("language", "en", "string", "Application language"),
     ("backup_enabled", True, "boolean", "Enable automatic backups"),
     ("backup_interval", 86400, "integer", "Backup interval in seconds"),
     ("backup_retention_days", 30, "integer", "Backup retention in days"),
@@ -151,6 +150,8 @@ _INIT_LOCK = RLock()
 
 
 def _normalize_path(db_path) -> str:
+    if db_path is None:
+        db_path = DB_PATH
     return str(Path(db_path).expanduser().resolve())
 
 
@@ -164,11 +165,11 @@ def _get_pool(db_path) -> SQLiteConnectionPool:
         return pool
 
 
-def get_connection(db_path=DB_PATH):
+def get_connection(db_path=None):
     return _get_pool(db_path).acquire()
 
 
-def close_pool(db_path=DB_PATH) -> None:
+def close_pool(db_path=None) -> None:
     path = _normalize_path(db_path)
     with _POOLS_LOCK:
         pool = _POOLS.pop(path, None)
@@ -228,8 +229,8 @@ def _initialize_default_settings(conn) -> None:
         )
 
 
-def init_db(db_path=DB_PATH):
-    path = Path(db_path).expanduser().resolve()
+def init_db(db_path=None):
+    path = Path(_normalize_path(db_path))
     normalized = str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _INIT_LOCK:
@@ -248,7 +249,7 @@ def init_db(db_path=DB_PATH):
 
 def _encrypt_setting_text(text: str, db_path) -> str:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    key = session_keys.get(db_path)
+    key = session_keys.get(_normalize_path(db_path))
     if key is None:
         raise ValueError("Vault must be unlocked to store encrypted settings")
     nonce = os.urandom(12)
@@ -258,13 +259,13 @@ def _encrypt_setting_text(text: str, db_path) -> str:
 
 def _decrypt_setting_text(text: str, db_path) -> str:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    key = session_keys.get(db_path)
+    key = session_keys.get(_normalize_path(db_path))
     if key is None:
         raise ValueError("Vault must be unlocked to read encrypted settings")
     payload = base64.b64decode(text.encode("ascii"))
     return AESGCM(key).decrypt(payload[:12], payload[12:], b"cryptosafe-setting-v1").decode("utf-8")
 
-def get_setting(setting_key, db_path=DB_PATH):
+def get_setting(setting_key, db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         row = conn.execute("SELECT setting_value, setting_type, encrypted FROM settings WHERE setting_key = ?", (setting_key,)).fetchone()
@@ -276,7 +277,7 @@ def get_setting(setting_key, db_path=DB_PATH):
     return _deserialize_setting(value, row["setting_type"])
 
 
-def set_setting(setting_key, setting_value, setting_type="string", description=None, db_path=DB_PATH, encrypted=False):
+def set_setting(setting_key, setting_value, setting_type="string", description=None, db_path=None, encrypted=False):
     init_db(db_path)
     value, real_type = _serialize_setting(setting_value, None if setting_type == "string" else setting_type)
     encrypted_flag = 1 if encrypted else 0
@@ -300,7 +301,7 @@ def set_setting(setting_key, setting_value, setting_type="string", description=N
     return True
 
 
-def get_all_settings(db_path=DB_PATH):
+def get_all_settings(db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         rows = conn.execute("SELECT setting_key, setting_value, setting_type, encrypted FROM settings ORDER BY setting_key").fetchall()
@@ -313,7 +314,7 @@ def get_all_settings(db_path=DB_PATH):
     return result
 
 
-def update_settings(settings_dict, db_path=DB_PATH):
+def update_settings(settings_dict, db_path=None):
     params = {
         "argon2_time": int(settings_dict.get("argon2_time_cost", get_setting("argon2_time_cost", db_path) or 3)),
         "argon2_memory": int(settings_dict.get("argon2_memory_cost", get_setting("argon2_memory_cost", db_path) or 65536)),
@@ -329,7 +330,7 @@ def update_settings(settings_dict, db_path=DB_PATH):
     return True
 
 
-def get_key_derivation_params(db_path=DB_PATH):
+def get_key_derivation_params(db_path=None):
     return {
         "argon2_time": get_setting("argon2_time_cost", db_path) or 3,
         "argon2_memory": get_setting("argon2_memory_cost", db_path) or 65536,
@@ -338,7 +339,7 @@ def get_key_derivation_params(db_path=DB_PATH):
     }
 
 
-def get_password_policy(db_path=DB_PATH):
+def get_password_policy(db_path=None):
     return {
         "min_length": get_setting("password_min_length", db_path) or 12,
         "require_uppercase": get_setting("password_require_uppercase", db_path) is not False,
@@ -349,10 +350,11 @@ def get_password_policy(db_path=DB_PATH):
     }
 
 
-def get_security_settings(db_path=DB_PATH):
+def get_security_settings(db_path=None):
+    clipboard_timeout = get_setting("clipboard_timeout", db_path)
     return {
         "auto_lock_timeout": get_setting("auto_lock_timeout", db_path) or 300,
-        "clipboard_timeout": get_setting("clipboard_timeout", db_path) or 30,
+        "clipboard_timeout": 30 if clipboard_timeout is None else clipboard_timeout,
         "inactivity_lock": get_setting("inactivity_lock", db_path) is not False,
         "keychain_enabled": get_setting("keychain_enabled", db_path) is not False,
         "fast_unlock_enabled": get_setting("fast_unlock_enabled", db_path) is not False,
@@ -364,7 +366,7 @@ def get_security_settings(db_path=DB_PATH):
     }
 
 
-def get_backup_settings(db_path=DB_PATH):
+def get_backup_settings(db_path=None):
     return {
         "backup_enabled": get_setting("backup_enabled", db_path) is not False,
         "backup_interval": get_setting("backup_interval", db_path) or 86400,
@@ -372,7 +374,7 @@ def get_backup_settings(db_path=DB_PATH):
     }
 
 
-def get_audit_settings(db_path=DB_PATH):
+def get_audit_settings(db_path=None):
     return {
         "audit_log_enabled": get_setting("audit_log_enabled", db_path) is not False,
         "audit_log_retention_days": get_setting("audit_log_retention_days", db_path) or 365,
@@ -381,7 +383,7 @@ def get_audit_settings(db_path=DB_PATH):
     }
 
 
-def _store_auth_record(password: str, db_path=DB_PATH):
+def _store_auth_record(password: str, db_path=None):
     from src.core.crypto.key_derivation import KeyDerivation
     params = get_key_derivation_params(db_path)
     policy = get_password_policy(db_path)
@@ -415,7 +417,8 @@ def _store_auth_record(password: str, db_path=DB_PATH):
     return key
 
 
-def set_master_password(password, db_path=DB_PATH):
+def set_master_password(password, db_path=None):
+    db_path = _normalize_path(db_path)
     init_db(db_path)
     key = _store_auth_record(password, db_path)
     ttl = get_setting("cache_ttl", db_path) or 3600
@@ -423,7 +426,7 @@ def set_master_password(password, db_path=DB_PATH):
     return True
 
 
-def _get_auth_hash(db_path=DB_PATH):
+def _get_auth_hash(db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         row = conn.execute(
@@ -432,7 +435,7 @@ def _get_auth_hash(db_path=DB_PATH):
     return row["key_data"].decode("utf-8") if row else None
 
 
-def get_pbkdf2_record(db_path=DB_PATH):
+def get_pbkdf2_record(db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         salt_row = conn.execute(
@@ -458,13 +461,14 @@ def get_pbkdf2_record(db_path=DB_PATH):
     return bytes(salt_row["key_data"]), params
 
 
-def get_pbkdf2_salt(db_path=DB_PATH):
+def get_pbkdf2_salt(db_path=None):
     return get_pbkdf2_record(db_path)[0]
 
 
-def verify_master_password(password, db_path=DB_PATH):
+def verify_master_password(password, db_path=None):
     from src.core.crypto.key_derivation import KeyDerivation
     path = _normalize_path(db_path)
+    db_path = path
     auth_hash = _get_auth_hash(db_path)
     salt, stored_params = get_pbkdf2_record(db_path)
     if not auth_hash or not salt:
@@ -488,7 +492,7 @@ def verify_master_password(password, db_path=DB_PATH):
     return True
 
 
-def has_master_password(db_path=DB_PATH):
+def has_master_password(db_path=None):
     return _get_auth_hash(db_path) is not None
 
 
@@ -503,12 +507,13 @@ class _SessionKeyManager:
         return key
 
 
-def _entry_manager(db_path=DB_PATH):
+def _entry_manager(db_path=None):
     from src.core.vault.entry_manager import EntryManager
+    db_path = _normalize_path(db_path)
     return EntryManager(db_path, _SessionKeyManager(db_path))
 
 
-def add_vault_entry(title, username, password, url, notes, tags, db_path=DB_PATH):
+def add_vault_entry(title, username, password, url, notes, tags, db_path=None):
     data = {
         "title": title,
         "username": username or "",
@@ -521,18 +526,18 @@ def add_vault_entry(title, username, password, url, notes, tags, db_path=DB_PATH
     return _entry_manager(db_path).create_entry(data)
 
 
-def get_vault_entry(entry_id, db_path=DB_PATH):
+def get_vault_entry(entry_id, db_path=None):
     try:
         return _entry_manager(db_path).get_entry(entry_id)
     except ValueError:
         return None
 
 
-def get_all_vault_entries(db_path=DB_PATH):
+def get_all_vault_entries(db_path=None):
     return _entry_manager(db_path).get_all_entries()
 
 
-def update_vault_entry(entry_id, title=None, username=None, password=None, url=None, notes=None, tags=None, db_path=DB_PATH):
+def update_vault_entry(entry_id, title=None, username=None, password=None, url=None, notes=None, tags=None, db_path=None):
     updates = {}
     for key, value in {
         "title": title, "username": username, "password": password,
@@ -543,7 +548,7 @@ def update_vault_entry(entry_id, title=None, username=None, password=None, url=N
     return _entry_manager(db_path).update_entry(entry_id, updates)
 
 
-def delete_vault_entry(entry_id, db_path=DB_PATH):
+def delete_vault_entry(entry_id, db_path=None):
     return _entry_manager(db_path).delete_entry(entry_id, soft_delete=True)
 
 
@@ -557,20 +562,20 @@ def parse_search_query(query):
     return SearchService().parse(query)
 
 
-def search_vault_entries(search_term, db_path=DB_PATH):
+def search_vault_entries(search_term, db_path=None):
     return _entry_manager(db_path).search_entries(search_term)
 
 
-def search_vault_entries_advanced(search_term, field=None, case_sensitive=False, db_path=DB_PATH):
+def search_vault_entries_advanced(search_term, field=None, case_sensitive=False, db_path=None):
     query = f'{field}:"{search_term}"' if field else search_term
     return _entry_manager(db_path).search_entries(query)
 
 
-def update_fts_index(db_path=DB_PATH):
+def update_fts_index(db_path=None):
     return 0
 
 
-def _pending_audit(action, entry_id=None, details=None, severity="INFO", source="pre-auth", db_path=DB_PATH):
+def _pending_audit(action, entry_id=None, details=None, severity="INFO", source="pre-auth", db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         cursor = conn.execute(
@@ -581,7 +586,7 @@ def _pending_audit(action, entry_id=None, details=None, severity="INFO", source=
         return cursor.lastrowid
 
 
-def _flush_pending_audit(logger, db_path=DB_PATH):
+def _flush_pending_audit(logger, db_path=None):
     with get_connection(db_path) as conn:
         rows = conn.execute("SELECT * FROM audit_pending ORDER BY id ASC").fetchall()
     completed = []
@@ -597,7 +602,8 @@ def _flush_pending_audit(logger, db_path=DB_PATH):
             conn.commit()
 
 
-def add_audit_log(action, entry_id=None, details=None, db_path=DB_PATH, severity="INFO", source="application"):
+def add_audit_log(action, entry_id=None, details=None, db_path=None, severity="INFO", source="application"):
+    db_path = _normalize_path(db_path)
     if get_setting("audit_log_enabled", db_path) is False:
         return None
     try:
@@ -617,7 +623,7 @@ def add_audit_log(action, entry_id=None, details=None, db_path=DB_PATH, severity
         return _pending_audit(action, entry_id, details, severity, source, db_path)
 
 
-def get_audit_logs(limit=100, db_path=DB_PATH):
+def get_audit_logs(limit=100, db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         signed = [dict(row) for row in conn.execute(
@@ -634,12 +640,12 @@ def get_audit_logs(limit=100, db_path=DB_PATH):
     return signed
 
 
-def verify_audit_log(db_path=DB_PATH, limit=None):
+def verify_audit_log(db_path=None, limit=None):
     from src.core.audit.log_verifier import LogVerifier
-    return LogVerifier(db_path).verify(limit).to_dict()
+    return LogVerifier(_normalize_path(db_path)).verify(limit).to_dict()
 
 
-def backup_db(to_path, db_path=DB_PATH):
+def backup_db(to_path, db_path=None):
     init_db(db_path)
     destination = Path(to_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -653,26 +659,27 @@ def backup_db(to_path, db_path=DB_PATH):
     return str(destination)
 
 
-def restore_db(from_path, db_path=DB_PATH):
+def restore_db(from_path, db_path=None):
     source = Path(from_path)
     if not source.exists():
         raise FileNotFoundError("Backup file not found")
-    close_pool(db_path)
-    session_keys.clear(db_path)
-    shutil.copy2(source, db_path)
-    migrate_database(db_path)
+    target = _normalize_path(db_path)
+    close_pool(target)
+    session_keys.clear(target)
+    shutil.copy2(source, target)
+    migrate_database(target)
     with _INIT_LOCK:
-        _INITIALIZED_DATABASES.add(_normalize_path(db_path))
+        _INITIALIZED_DATABASES.add(target)
     return True
 
 
-def get_db_version(db_path=DB_PATH):
+def get_db_version(db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
 
 
-def reset_settings_to_default(db_path=DB_PATH):
+def reset_settings_to_default(db_path=None):
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.execute("DELETE FROM settings")
@@ -681,11 +688,11 @@ def reset_settings_to_default(db_path=DB_PATH):
     return True
 
 
-def export_settings(db_path=DB_PATH):
+def export_settings(db_path=None):
     return json.dumps(get_all_settings(db_path), ensure_ascii=False, indent=2)
 
 
-def import_settings(settings_json, db_path=DB_PATH):
+def import_settings(settings_json, db_path=None):
     try:
         settings = json.loads(settings_json)
         if not isinstance(settings, dict):

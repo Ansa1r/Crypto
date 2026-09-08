@@ -7,7 +7,7 @@ from src.database.db import get_connection, init_db, set_master_password
 def setup(tmp_path):
     db = tmp_path / "audit.db"
     init_db(db)
-    set_master_password("StrongMasterPassword!123", db)
+    set_master_password("Strong-Vault!2026", db)
     return db, KeyManager().bind_database(db)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import tempfile
 from pathlib import Path
@@ -59,6 +60,9 @@ class KeyManager:
     def login(self, master_password: str, stored_auth_hash: str, encryption_salt: bytes | None = None,
               use_keychain: bool = False) -> bool:
         salt = encryption_salt
+        if salt is None and self._db_path:
+            from src.database.db import get_pbkdf2_salt
+            salt = get_pbkdf2_salt(self._db_path)
         if salt is None:
             _, salt, _ = self.key_storage.get_auth_data()
         valid, key = self.authentication.verify_master_password(master_password, stored_auth_hash, salt)
@@ -131,6 +135,8 @@ class KeyManager:
         old_salt, stored_kdf_params = get_pbkdf2_record(db_path)
         if not old_salt:
             return False, "Encryption salt is unavailable"
+        if secrets.compare_digest(current_password.encode("utf-8"), new_password.encode("utf-8")):
+            return False, "New master password must be different from the current password"
         current_kd.pbkdf2_iterations = int(stored_kdf_params.get("iterations", current_kd.pbkdf2_iterations))
         old_key = current_kd.derive_encryption_key(current_password, old_salt)
         new_kd = KeyDerivation(params)

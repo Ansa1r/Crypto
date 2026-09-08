@@ -15,7 +15,6 @@ class KeyStorage:
     def __init__(self, username: str = "default", fallback_dir=None, auto_lock_manager=None, service_name: str = "CryptoSafe"):
         self.username = username or "default"
         self.service_name = service_name
-        self.fallback_dir = Path(fallback_dir).expanduser() if fallback_dir else None
         self.auto_lock_manager = auto_lock_manager
         self.use_keychain = True
         self.key_timestamp = None
@@ -25,10 +24,14 @@ class KeyStorage:
         self.cache_enabled = True
         self.cache_ttl = 3600
         self._metadata_dir = Path.home() / ".cryptosafe"
+        self.fallback_dir = Path(fallback_dir).expanduser() if fallback_dir else self._metadata_dir
         self._metadata_dir.mkdir(parents=True, exist_ok=True)
 
     def _cache_name(self, purpose: str) -> str:
         return f"{self.username}:{purpose}"
+
+    def _get_fallback_path(self, key_type: str) -> Path:
+        return self.fallback_dir / f"{self.username}_{key_type}.json"
 
     def _put_cache(self, purpose: str, key: bytes) -> None:
         if not self.cache_enabled:
@@ -226,7 +229,19 @@ class KeyStorage:
         self._keychain_delete(f"{self.username}:encryption")
 
     def clear_all_fallback_data(self) -> None:
-        return None
+        paths = [
+            self._get_fallback_path("enc_key"),
+            self._get_fallback_path("auth_data"),
+            self._get_fallback_path("session_data"),
+            self._metadata_dir / f"{self.username}_auth.json",
+        ]
+        if self.fallback_dir.exists():
+            paths.extend(self.fallback_dir.glob(f"{self.username}_key_*.json"))
+        for path in set(paths):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     def store_session_data(self, session_data: dict) -> None:
         self._session_data = dict(session_data or {})

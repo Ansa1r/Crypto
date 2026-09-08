@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QTreeWidget, QTreeWidgetItem, QHeaderView, QMenu, QAbstractItemView, QApplication
+from PyQt6.QtWidgets import QTreeWidget, QTreeWidgetItem, QHeaderView, QMenu, QAbstractItemView
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 
@@ -10,6 +10,8 @@ class SecureTable(QTreeWidget):
     itemEditRequested = pyqtSignal(object)
     itemDeleteRequested = pyqtSignal(object)
     itemsDeleteRequested = pyqtSignal(list)
+    itemsCopyUsernamesRequested = pyqtSignal(list)
+    itemsCopyPasswordsRequested = pyqtSignal(list)
     itemShowPasswordRequested = pyqtSignal(object)
 
     def __init__(self, parent=None):
@@ -226,23 +228,25 @@ class SecureTable(QTreeWidget):
 
     def _copy_all_usernames(self):
         selected_items = self.selectedItems()
-        usernames = []
-        for item in selected_items:
-            username = item.data(1, Qt.ItemDataRole.UserRole)
-            if username:
-                usernames.append(username)
-        if usernames:
-            QApplication.clipboard().setText("\n".join(usernames))
+        if any(item.data(1, Qt.ItemDataRole.UserRole) for item in selected_items):
+            self.itemsCopyUsernamesRequested.emit(selected_items)
 
     def _copy_all_passwords(self):
         selected_items = self.selectedItems()
-        passwords = []
-        for item in selected_items:
-            password = item.data(3, Qt.ItemDataRole.UserRole)
-            if password:
-                passwords.append(password)
-        if passwords:
-            QApplication.clipboard().setText("\n".join(passwords))
+        if any(item.data(3, Qt.ItemDataRole.UserRole) for item in selected_items):
+            self.itemsCopyPasswordsRequested.emit(selected_items)
+
+    def clear_sensitive_data(self):
+        for entry in self._all_entries:
+            for key in ("username", "password", "url", "notes", "tags", "totp_secret", "sharing_metadata"):
+                if key in entry:
+                    entry[key] = ""
+        for index in range(self.topLevelItemCount()):
+            item = self.topLevelItem(index)
+            for column in range(1, 6):
+                item.setData(column, Qt.ItemDataRole.UserRole, "")
+        self.clear()
+        self._all_entries = []
 
     def _delete_all_selected(self):
         selected_ids = self.get_selected_entry_ids()

@@ -1,11 +1,10 @@
-import pytest
 import tempfile
 import shutil
 from pathlib import Path
 from src.core.key_manager import KeyManager
 from src.database.db import init_db, set_master_password, add_vault_entry, get_all_vault_entries, \
-    verify_master_password, has_master_password, get_connection
-from src.core.crypto.placeholder import AES256Placeholder
+    verify_master_password, has_master_password, get_connection, close_pool
+from src.core.session import session_keys
 
 
 class TestFullIntegration:
@@ -13,14 +12,12 @@ class TestFullIntegration:
     def setup_method(self):
         self.temp_dir = tempfile.mkdtemp()
         self.db_path = Path(self.temp_dir) / "test_vault.db"
-        self.master_password = "MasterPassword123!"
+        self.master_password = "Vault-Key!2026x"
 
         init_db(self.db_path)
         set_master_password(self.master_password, self.db_path)
 
-        self.key_manager = KeyManager()
-        self.encryption_service = AES256Placeholder(self.key_manager)
-        self.key_manager.set_encryption_service(self.encryption_service)
+        self.key_manager = KeyManager().bind_database(self.db_path)
 
         from src.database.db import get_connection
         with get_connection(self.db_path) as conn:
@@ -31,6 +28,9 @@ class TestFullIntegration:
             self.stored_auth_hash = row['key_data'].decode('utf-8') if row else None
 
     def teardown_method(self):
+        self.key_manager.logout()
+        session_keys.clear(self.db_path)
+        close_pool(self.db_path)
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_complete_workflow(self):
@@ -48,7 +48,7 @@ class TestFullIntegration:
             tags="email,work",
             db_path=self.db_path
         )
-        assert entry_id > 0
+        assert entry_id
 
         entry_id2 = add_vault_entry(
             title="GitHub",
@@ -59,12 +59,12 @@ class TestFullIntegration:
             tags="dev,github",
             db_path=self.db_path
         )
-        assert entry_id2 > 0
+        assert entry_id2
 
         entries = get_all_vault_entries(self.db_path)
         assert len(entries) == 2
 
-        new_password = "NewStrongPassword789!"
+        new_password = "N3w-Vault-Key!789"
 
         success, message = self.key_manager.change_password(
             self.master_password,

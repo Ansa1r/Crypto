@@ -17,34 +17,34 @@ class ParameterValidator:
 
     def validate_argon2_params(self, time_cost: int, memory_cost: int, parallelism: int) -> Tuple[bool, List[str]]:
         errors = []
+        time_valid = type(time_cost) is int
+        memory_valid = type(memory_cost) is int
+        parallelism_valid = type(parallelism) is int
 
-        if not isinstance(time_cost, int):
+        if not time_valid:
             errors.append("time_cost must be an integer")
         elif time_cost < self.min_argon2_time:
             errors.append(f"time_cost cannot be less than {self.min_argon2_time}")
         elif time_cost > self.max_argon2_time:
             errors.append(f"time_cost cannot exceed {self.max_argon2_time}")
 
-        if not isinstance(memory_cost, int):
+        if not memory_valid:
             errors.append("memory_cost must be an integer")
         elif memory_cost < self.min_argon2_memory:
             errors.append(f"memory_cost cannot be less than {self.min_argon2_memory} KB")
         elif memory_cost > self.max_argon2_memory:
             errors.append(f"memory_cost cannot exceed {self.max_argon2_memory} KB")
 
-        if not isinstance(parallelism, int):
+        if not parallelism_valid:
             errors.append("parallelism must be an integer")
         elif parallelism < self.min_argon2_parallelism:
             errors.append(f"parallelism cannot be less than {self.min_argon2_parallelism}")
         elif parallelism > self.max_argon2_parallelism:
             errors.append(f"parallelism cannot exceed {self.max_argon2_parallelism}")
 
-        estimated_memory_mb = memory_cost / 1024
-        if estimated_memory_mb > 512:
-            errors.append(
-                f"Estimated memory usage ({estimated_memory_mb:.0f} MB) exceeds recommended maximum of 512 MB")
-
-        if parallelism > memory_cost / 1024:
+        memory_in_range = memory_valid and self.min_argon2_memory <= memory_cost <= self.max_argon2_memory
+        parallelism_in_range = parallelism_valid and self.min_argon2_parallelism <= parallelism <= self.max_argon2_parallelism
+        if memory_in_range and parallelism_in_range and parallelism > memory_cost / 1024:
             errors.append("parallelism cannot exceed memory_cost / 1024")
 
         return len(errors) == 0, errors

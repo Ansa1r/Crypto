@@ -1,5 +1,3 @@
-import faulthandler
-faulthandler.enable()
 import sys
 import os
 from datetime import datetime
@@ -8,72 +6,20 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QPushButton, QLabel, QLineEdit,
-    QTreeWidget, QTreeWidgetItem, QMessageBox, QDialog,
-    QMenuBar, QMenu, QStatusBar, QDialogButtonBox,
-    QFrame, QHeaderView, QFileDialog, QSpinBox
+    QMessageBox, QDialog, QStatusBar, QDialogButtonBox,
+    QFrame, QFileDialog
 )
 from PyQt6.QtCore import Qt, QSize, QEvent, QTimer
 from PyQt6.QtGui import QAction, QFont, QKeySequence, QShortcut
 
-try:
-    from src.core.state_manager import StateManager
-    from src.core.events import EventBus
-    from src.database.db import (
-        init_db, add_vault_entry, get_all_vault_entries,
-        update_vault_entry, delete_vault_entry, search_vault_entries,
-        add_audit_log, set_master_password, verify_master_password,
-        has_master_password
-    )
-except ImportError:
-    class StateManager:
-        def __init__(self):
-            self.is_locked = True
-            self.current_user = None
-
-
-    class EventBus:
-        def publish(self, event_name, data=None):
-            print(f"[EVENT] {event_name} {data or ''}")
-
-
-    def init_db(*args, **kwargs):
-        pass
-
-
-    def add_vault_entry(*args, **kwargs):
-        return 1
-
-
-    def get_all_vault_entries(*args, **kwargs):
-        return []
-
-
-    def update_vault_entry(*args, **kwargs):
-        return True
-
-
-    def delete_vault_entry(*args, **kwargs):
-        return True
-
-
-    def search_vault_entries(*args, **kwargs):
-        return []
-
-
-    def add_audit_log(*args, **kwargs):
-        return 1
-
-
-    def set_master_password(*args, **kwargs):
-        pass
-
-
-    def verify_master_password(*args, **kwargs):
-        return False
-
-
-    def has_master_password(*args, **kwargs):
-        return False
+from src.core.state_manager import StateManager
+from src.core.events import EventBus
+from src.database.db import (
+    init_db, add_vault_entry, get_all_vault_entries,
+    update_vault_entry, delete_vault_entry, search_vault_entries,
+    add_audit_log, set_master_password, verify_master_password,
+    has_master_password
+)
 
 state_manager = StateManager()
 event_bus = EventBus()
@@ -193,6 +139,9 @@ class CryptoSafeMainWindow(QMainWindow):
         self.attempts = 0
         self.security_runtime = None
         self.tray_icon = None
+        self.table = None
+        self._security_ui_timer = None
+        self._lock_ui_visible = False
         self._shake_points = []
         self._panic_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Esc"), self)
         self._panic_shortcut.activated.connect(lambda: self.activate_panic_mode("hotkey"))
@@ -367,16 +316,19 @@ class CryptoSafeMainWindow(QMainWindow):
                 app.removeEventFilter(self)
             except Exception:
                 pass
+        if self.tray_icon:
+            try:
+                self.tray_icon.shutdown()
+            except Exception:
+                self.tray_icon.hide()
+            self.tray_icon.deleteLater()
+        self.tray_icon = None
         if self.security_runtime:
             try:
                 self.security_runtime.stop()
             except Exception:
                 pass
         self.security_runtime = None
-        if self.tray_icon:
-            self.tray_icon.hide()
-            self.tray_icon.deleteLater()
-        self.tray_icon = None
 
     def _security_lock_ui(self):
         if self.tray_icon:
@@ -384,8 +336,10 @@ class CryptoSafeMainWindow(QMainWindow):
         self._check_lock_state()
 
     def _poll_security_state(self):
-        if state_manager.is_locked and hasattr(self, "table"):
+        if state_manager.is_locked and not self._lock_ui_visible:
             self._security_lock_ui()
+        elif not state_manager.is_locked:
+            self._lock_ui_visible = False
 
     def eventFilter(self, obj, event):
         if self.security_runtime and not state_manager.is_locked:
@@ -446,7 +400,7 @@ class CryptoSafeMainWindow(QMainWindow):
         if state_manager.is_locked or not self.current_db_path:
             QMessageBox.warning(self, "Warning", "Please unlock the vault first")
             return
-        if not hasattr(self, "table"):
+        if not self.table:
             return
         selected_ids = self.table.get_selected_entry_ids()
         if len(selected_ids) != 1:
@@ -491,7 +445,7 @@ class CryptoSafeMainWindow(QMainWindow):
         toolbar.addWidget(self.search_box)
 
     def toggle_passwords_visibility(self, checked):
-        if hasattr(self, 'table'):
+        if self.table:
             self.table.set_global_password_visibility(checked)
             if checked:
                 self.toggle_password_action.setText("Hide Passwords")
@@ -501,7 +455,7 @@ class CryptoSafeMainWindow(QMainWindow):
                 self.status_bar.showMessage("Passwords hidden", 1000)
 
     def toggle_global_password_visibility(self):
-        if hasattr(self, 'table'):
+        if self.table:
             self.table.toggle_global_password_visibility()
             is_visible = self.table.is_global_password_visible()
             self.toggle_password_action.setChecked(is_visible)
@@ -518,18 +472,28 @@ class CryptoSafeMainWindow(QMainWindow):
         self.update_status()
 
     def _check_lock_state(self):
+        old_table = self.table
         for i in reversed(range(self.layout.count())):
             widget = self.layout.itemAt(i).widget()
             if widget:
                 widget.setParent(None)
 
+        if state_manager.is_locked or not self.current_db_path:
+            if old_table:
+                old_table.clear_sensitive_data()
+            self.current_entries.clear()
+            self.table = None
+
         if not self.current_db_path or not os.path.exists(self.current_db_path):
             self._show_first_run_screen()
+            self._lock_ui_visible = False
         elif state_manager.is_locked:
             self._show_locked_screen()
+            self._lock_ui_visible = True
         else:
             self._show_unlocked_content()
             self.load_entries()
+            self._lock_ui_visible = False
 
         self.update_status()
 
@@ -589,6 +553,8 @@ class CryptoSafeMainWindow(QMainWindow):
         self.table.itemCopyUsernameRequested.connect(self.copy_username_from_item)
         self.table.itemCopyPasswordRequested.connect(self.copy_password_from_item)
         self.table.itemCopyURLRequested.connect(self.copy_url_from_item)
+        self.table.itemsCopyUsernamesRequested.connect(self.copy_usernames_from_items)
+        self.table.itemsCopyPasswordsRequested.connect(self.copy_passwords_from_items)
         self.table.itemEditRequested.connect(self.edit_entry_from_item)
         self.table.itemDeleteRequested.connect(self.delete_single_entry)
         self.table.itemsDeleteRequested.connect(self.delete_multiple_entries)
@@ -599,37 +565,52 @@ class CryptoSafeMainWindow(QMainWindow):
     def on_table_double_clicked(self, item, column):
         self.edit_entry_from_item(item)
 
+    def _copy_secure_text(self, text, data_type, entry_id=None, message=None):
+        if not self.security_runtime or state_manager.is_locked:
+            QMessageBox.warning(self, "Clipboard", "Secure clipboard is unavailable while the vault is locked.")
+            return False
+        try:
+            self.security_runtime.clipboard.copy_text(text, data_type, entry_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Clipboard", f"Could not copy data securely:\n{str(exc)}")
+            return False
+        timeout = self.security_runtime.clipboard._configured_timeout()
+        suffix = "auto-clear disabled" if timeout == 0 else f"clears in {timeout} seconds"
+        self.status_bar.showMessage(message or f"Copied securely ({suffix})", 2500)
+        return True
+
     def copy_username_from_item(self, item):
         username = item.data(1, Qt.ItemDataRole.UserRole)
         if username:
             entry_id = item.data(0, Qt.ItemDataRole.UserRole)
-            if self.security_runtime:
-                self.security_runtime.clipboard.copy_username(username, entry_id)
-                timeout = self.security_runtime.clipboard._configured_timeout()
-                self.status_bar.showMessage(f"Username copied securely ({timeout}s timeout)", 2000)
-            else:
-                QApplication.clipboard().setText(username)
-            add_audit_log("UsernameCopied", entry_id, "Username copied to clipboard", db_path=self.current_db_path)
+            if self._copy_secure_text(username, "username", entry_id):
+                add_audit_log("UsernameCopied", entry_id, "Username copied to clipboard", db_path=self.current_db_path)
+
     def copy_password_from_item(self, item):
         password = item.data(3, Qt.ItemDataRole.UserRole)
         if password:
             entry_id = item.data(0, Qt.ItemDataRole.UserRole)
-            if self.security_runtime:
-                self.security_runtime.clipboard.copy_password(password, entry_id)
-                timeout = self.security_runtime.clipboard._configured_timeout()
-                self.status_bar.showMessage(f"Password copied securely (will clear in {timeout} seconds)", 2500)
-            else:
-                QApplication.clipboard().setText(password)
-            add_audit_log("PasswordCopied", entry_id, "Password copied to clipboard", db_path=self.current_db_path)
+            if self._copy_secure_text(password, "password", entry_id):
+                add_audit_log("PasswordCopied", entry_id, "Password copied to clipboard", db_path=self.current_db_path)
+
     def copy_url_from_item(self, item):
         url = item.data(2, Qt.ItemDataRole.UserRole)
         if url:
             entry_id = item.data(0, Qt.ItemDataRole.UserRole)
-            if self.security_runtime:
-                self.security_runtime.clipboard.copy_text(url, "url", entry_id)
-            else:
-                QApplication.clipboard().setText(url)
-            self.status_bar.showMessage("URL copied to clipboard", 2000)
+            self._copy_secure_text(url, "url", entry_id)
+
+    def copy_usernames_from_items(self, items):
+        values = [item.data(1, Qt.ItemDataRole.UserRole) for item in items]
+        values = [value for value in values if value]
+        if values and self._copy_secure_text("\n".join(values), "usernames"):
+            add_audit_log("UsernamesCopied", details=f"Copied {len(values)} usernames", db_path=self.current_db_path)
+
+    def copy_passwords_from_items(self, items):
+        values = [item.data(3, Qt.ItemDataRole.UserRole) for item in items]
+        values = [value for value in values if value]
+        if values and self._copy_secure_text("\n".join(values), "passwords"):
+            add_audit_log("PasswordsCopied", details=f"Copied {len(values)} passwords", db_path=self.current_db_path)
+
     def edit_entry_from_item(self, item):
         if not item:
             QMessageBox.warning(self, "Warning", "Please select an entry to edit")
@@ -701,7 +682,8 @@ class CryptoSafeMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                delete_vault_entry(entry_id, self.current_db_path)
+                if not delete_vault_entry(entry_id, self.current_db_path):
+                    raise RuntimeError("The entry was not deleted")
                 add_audit_log("EntryDeleted", entry_id, f"Deleted entry: {title}", db_path=self.current_db_path)
                 event_bus.publish("EntryDeleted", {"id": entry_id, "title": title})
                 self.table.remove_entry_by_id(entry_id)
@@ -725,22 +707,26 @@ class CryptoSafeMainWindow(QMainWindow):
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            try:
-                deleted_count = 0
-                for entry_id in entry_ids:
+            deleted_ids = []
+            failed_ids = []
+            for entry_id in entry_ids:
+                try:
                     entry = next((e for e in self.current_entries if e['id'] == entry_id), None)
                     if delete_vault_entry(entry_id, self.current_db_path):
-                        deleted_count += 1
+                        deleted_ids.append(entry_id)
                         if entry:
                             add_audit_log("EntryDeleted", entry_id, f"Deleted entry: {entry['title']}",
                                           db_path=self.current_db_path)
                             event_bus.publish("EntryDeleted", {"id": entry_id, "title": entry['title']})
-
-                self.table.remove_entries_by_ids(entry_ids)
-                self.current_entries = [e for e in self.current_entries if e['id'] not in entry_ids]
-                self.status_bar.showMessage(f"Deleted {deleted_count} entry(s)", 2000)
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete entries:\n{str(e)}")
+                    else:
+                        failed_ids.append(entry_id)
+                except Exception:
+                    failed_ids.append(entry_id)
+            self.table.remove_entries_by_ids(deleted_ids)
+            self.current_entries = [e for e in self.current_entries if e['id'] not in deleted_ids]
+            self.status_bar.showMessage(f"Deleted {len(deleted_ids)} entry(s)", 2000)
+            if failed_ids:
+                QMessageBox.warning(self, "Delete Incomplete", f"Could not delete {len(failed_ids)} entry(s).")
 
     def show_single_password(self, item):
         password = item.data(3, Qt.ItemDataRole.UserRole)
@@ -749,19 +735,16 @@ class CryptoSafeMainWindow(QMainWindow):
             msg.setWindowTitle("Password")
             msg.setText(f"Password for {item.text(0)}:")
             msg.setInformativeText(password)
-            msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Copy)
-            copy_btn = msg.button(QMessageBox.StandardButton.Copy)
-            copy_btn.setText("Copy to Clipboard")
-            if msg.exec() == QMessageBox.StandardButton.Copy:
+            msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+            copy_btn = msg.addButton("Copy to Clipboard", QMessageBox.ButtonRole.ActionRole)
+            msg.exec()
+            if msg.clickedButton() is copy_btn:
                 entry_id = item.data(0, Qt.ItemDataRole.UserRole)
-                if self.security_runtime:
-                    self.security_runtime.clipboard.copy_password(password, entry_id)
-                else:
-                    QApplication.clipboard().setText(password)
-                self.status_bar.showMessage("Password copied securely", 2000)
-                add_audit_log("PasswordCopied", entry_id, "Password shown and copied", db_path=self.current_db_path)
+                if self._copy_secure_text(password, "password", entry_id):
+                    add_audit_log("PasswordCopied", entry_id, "Password shown and copied", db_path=self.current_db_path)
+
     def load_entries(self):
-        if not self.current_db_path or not os.path.exists(self.current_db_path):
+        if not self.current_db_path or not os.path.exists(self.current_db_path) or not self.table:
             return
 
         self.current_entries = get_all_vault_entries(self.current_db_path)
@@ -769,7 +752,7 @@ class CryptoSafeMainWindow(QMainWindow):
         self.status_bar.showMessage(f"Loaded {len(self.current_entries)} entries")
 
     def search_entries(self, text):
-        if not self.current_db_path:
+        if not self.current_db_path or not self.table:
             return
 
         if not text:
@@ -803,10 +786,10 @@ class CryptoSafeMainWindow(QMainWindow):
             QMessageBox.critical(self, "Error", "No master password set for this vault")
             return
 
-        dialog = UnlockDialog(self)
-        password = dialog.get_password()
-
-        if password:
+        while self.attempts < self.max_attempts:
+            password = UnlockDialog(self).get_password()
+            if not password:
+                return
             if verify_master_password(password, self.current_db_path):
                 self.attempts = 0
                 state_manager.is_locked = False
@@ -815,43 +798,43 @@ class CryptoSafeMainWindow(QMainWindow):
                 add_audit_log("UserLoggedIn", details="User unlocked vault", db_path=self.current_db_path)
                 self._start_security_runtime()
                 self._check_lock_state()
-            else:
-                self.attempts += 1
-                remaining = self.max_attempts - self.attempts
+                return
+            self.attempts += 1
+            remaining = self.max_attempts - self.attempts
+            if remaining <= 0:
+                QMessageBox.critical(self, "Access Denied",
+                                     "Maximum login attempts exceeded.\nThe application will close.")
+                self.close()
+                return
+            if hasattr(self, 'attempts_label'):
+                self.attempts_label.setText(f"Invalid password. {remaining} attempts remaining.")
+            QMessageBox.warning(self, "Access Denied",
+                                f"Invalid password. {remaining} attempts remaining.")
 
-                if remaining <= 0:
-                    QMessageBox.critical(self, "Access Denied",
-                                         "Maximum login attempts exceeded.\nThe application will close.")
-                    self.close()
-                else:
-                    if hasattr(self, 'attempts_label'):
-                        self.attempts_label.setText(f"Invalid password. {remaining} attempts remaining.")
-
-                    QMessageBox.warning(self, "Access Denied",
-                                        f"Invalid password. {remaining} attempts remaining.")
-
-                    self.unlock_dialog()
+    def _validate_master_password(self, password, confirm):
+        if not password or not confirm:
+            QMessageBox.warning(self, "Error", "Password cannot be empty")
+            return False
+        if password != confirm:
+            QMessageBox.critical(self, "Error", "Passwords do not match")
+            return False
+        from src.core.crypto.key_derivation import KeyDerivation
+        is_valid, errors = KeyDerivation().validate_password_strength(password)
+        if not is_valid:
+            QMessageBox.critical(
+                self,
+                "Weak Password",
+                "Password does not meet security requirements:\n\n" + "\n".join(errors),
+            )
+            return False
+        return True
 
     def first_run_setup(self):
         dialog = FirstRunDialog(self)
         password, confirm, db_path = dialog.get_data()
 
         if password is not None:
-            if not password or not confirm:
-                QMessageBox.warning(self, "Error", "Password cannot be empty")
-                return
-
-            if password != confirm:
-                QMessageBox.critical(self, "Error", "Passwords do not match")
-                return
-
-            from src.core.crypto.key_derivation import KeyDerivation
-            kd = KeyDerivation()
-            is_valid, errors = kd.validate_password_strength(password)
-
-            if not is_valid:
-                error_msg = "Password does not meet security requirements:\n\n" + "\n".join(errors)
-                QMessageBox.critical(self, "Weak Password", error_msg)
+            if not self._validate_master_password(password, confirm):
                 return
 
             try:
@@ -892,7 +875,7 @@ class CryptoSafeMainWindow(QMainWindow):
             dialog = FirstRunDialog(self)
             password, confirm, _ = dialog.get_data()
 
-            if password and password == confirm and len(password) >= 4:
+            if password is not None and self._validate_master_password(password, confirm):
                 try:
                     self.current_db_path = path
                     init_db(path)
@@ -943,13 +926,16 @@ class CryptoSafeMainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
+                self._stop_security_runtime()
+                state_manager.lock()
                 try:
                     from src.database.db import restore_db
                     restore_db(backup_path, self.current_db_path)
                     add_audit_log("VaultRestored", details=f"Restored from {backup_path}", db_path=self.current_db_path)
-                    self.load_entries()
-                    QMessageBox.information(self, "Success", "Vault restored successfully")
+                    self._check_lock_state()
+                    QMessageBox.information(self, "Success", "Vault restored successfully. Unlock it to continue.")
                 except Exception as e:
+                    self._check_lock_state()
                     QMessageBox.critical(self, "Error", f"Restore failed:\n{str(e)}")
 
     def add_entry(self):
@@ -1081,22 +1067,31 @@ class CryptoSafeMainWindow(QMainWindow):
         )
 
         if reply == QMessageBox.StandardButton.Yes:
-            try:
-                deleted_count = 0
-                for entry_id in selected_ids:
+            deleted_ids = []
+            failed_ids = []
+            for entry_id in selected_ids:
+                try:
                     entry = next((e for e in self.current_entries if e['id'] == entry_id), None)
                     if delete_vault_entry(entry_id, self.current_db_path):
-                        deleted_count += 1
+                        deleted_ids.append(entry_id)
                         if entry:
                             add_audit_log("EntryDeleted", entry_id, f"Deleted entry: {entry['title']}",
                                           db_path=self.current_db_path)
                             event_bus.publish("EntryDeleted", {"id": entry_id, "title": entry['title']})
-                    self.table.remove_entry_by_id(entry_id)
-
-                self.current_entries = [e for e in self.current_entries if e['id'] not in selected_ids]
-                QMessageBox.information(self, "Success", f"Deleted {deleted_count} entry(s)")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Failed to delete entry:\n{str(e)}")
+                    else:
+                        failed_ids.append(entry_id)
+                except Exception:
+                    failed_ids.append(entry_id)
+            self.table.remove_entries_by_ids(deleted_ids)
+            self.current_entries = [e for e in self.current_entries if e['id'] not in deleted_ids]
+            if failed_ids:
+                QMessageBox.warning(
+                    self,
+                    "Delete Incomplete",
+                    f"Deleted {len(deleted_ids)} entry(s); could not delete {len(failed_ids)} entry(s).",
+                )
+            else:
+                QMessageBox.information(self, "Success", f"Deleted {len(deleted_ids)} entry(s)")
 
     def show_audit_log(self):
         viewer = AuditLogViewer(self, self.current_db_path)
